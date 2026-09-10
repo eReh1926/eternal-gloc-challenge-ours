@@ -1,41 +1,42 @@
+"""CNN-based edge detector using ONNX Runtime (already in Docker image).
+Falls back to adaptive Canny if the ONNX model is not available."""
+
 import cv2
 import numpy as np
 import os
 
+
 class CNNEdgeDetector:
     def __init__(self, onnx_path: str):
-        if not os.path.exists(onnx_path):
-            print(f"WARNING: CNN model not found at {onnx_path}. Falling back to Canny.")
-            self.net = None
+        self.session = None
+        if os.path.exists(onnx_path):
+            try:
+                import onnxruntime as ort
+                self.session = ort.InferenceSession(
+                    onnx_path, providers=["CPUExecutionProvider"])
+                self.input_name = self.session.get_inputs()[0].name
+            except Exception as e:
+                print(f"WARNING: ONNX load failed ({e}), falling back to Canny.")
         else:
-            self.net = cv2.dnn.readNetFromONNX(onnx_path)
+            print(f"INFO: No CNN model at {onnx_path}, using adaptive Canny.")
 
     def __call__(self, image: np.ndarray) -> np.ndarray:
-        if self.net is None:
-            return self._fallback_canny(image)
+        if self.session is not None:
+            return self._run_cnn(image)
+        return self._adaptive_canny(image)
 
-        # Grayscale
+    def _run_cnn(self, image: np.ndarray) -> np.ndarray:
         gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY) if image.ndim == 3 else image
-        
-        # Convert to float32 blob (1, 1, H, W)
-        inp = cv2.dnn.blobFromImage(gray, scalefactor=1.0/255.0, size=(gray.shape[1], gray.shape[0]),
-                                    mean=(0,), swapRB=False, crop=False)
-        self.net.setInput(inp)
-        out = self.net.forward()
+        blob = gray.astype(np.float32)[np.newaxis, np.newaxis] / 255.0
+        out = self.session.run(None, {self.input_name: blob})[0]
+        edges = out[0, 0]
+        edges = cv2.normalize(edges, None, 0.0, 1.0, cv2.NORM_MINMAX)
+        return (edges > 0.5).astype(np.float32)
 
-        # Output is (1, 1, H, W)
-        out = out[0, 0]
-        # Normalize to 0-1
-        out = cv2.normalize(out, None, 0.0, 1.0, cv2.NORM_MINMAX)
-        # Binarize
-        edges = (out > 0.5).astype(np.float32)
-        return edges
-
-    def _fallback_canny(self, image: np.ndarray, sigma: float = 0.33) -> np.ndarray:
+    @staticmethod
+    def _adaptive_canny(image: np.ndarray, sigma: float = 0.33) -> np.ndarray:
         gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY) if image.ndim == 3 else image
         median = float(np.median(gray))
-        low_threshold = int(max(0, (1.0 - sigma) * median))
-        high_threshold = int(min(255, (1.0 + sigma) * median))
-        edges = cv2.Canny(gray, low_threshold, high_threshold)
-        return edges.astype(np.float32) / 255.0
-
+        lo = int(max(0, (1.0 - sigma) * median))
+        hi = int(min(255, (1.0 + sigma) * median))
+        return cv2.Canny(gray, lo, hi).astype(np.float32) / 255.0
