@@ -27,7 +27,12 @@ YAW_STEP_DEG = 3.0
 # to move) and keep whichever of the two passes scores higher. 0.0 disables the fine pass.
 FINE_YAW_STEP_DEG = 0.5
 FINE_YAW_WIN_DEG = 4.5
-ICP_CROP_RADIUS_M = 5.0
+# 5 m was too small a context window for ICP to constrain the fit. Point-to-plane ICP is only
+# pinned where surface normals span several orientations, and a 5 m disc around a warehouse
+# pose is mostly one flat floor, so the solution slides (scenario 000036 lands 0.175 m / 2.4 deg
+# off). A dev sweep over 5/7.5/10/15/20/25/30/40 m is monotone in score (99.510 -> 99.857) but
+# ICP cost grows ~r^2 (124 -> 2926 ms/scenario); 10 m is the knee: +0.297 score for +2.7% runtime.
+ICP_CROP_RADIUS_M = 10.0
 SENSOR_HEIGHT_M = 1.0  # fixed rig height (see docs/SENSORS.md); ICP needs
                        # this as initial Z to find correspondences
 
