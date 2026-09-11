@@ -40,7 +40,9 @@ RESOLUTION_M = 0.25
 YAW_STEP_DEG = 3.0
 FINE_YAW_STEP_DEG = 0.5
 FINE_YAW_WIN_DEG = 4.5
-ICP_CROP_RADIUS_M = 5.0
+# Matches the baseline's refinement change (5 m -> 10 m): a 5 m disc is mostly flat floor, so
+# point-to-plane ICP is under-constrained and slides; 10 m pulls in racks/walls and pins the fit.
+ICP_CROP_RADIUS_M = 10.0
 SENSOR_HEIGHT_M = 1.0
 TOP_K = 2
 CAMERA_CROP_RADIUS_M = 30.0
