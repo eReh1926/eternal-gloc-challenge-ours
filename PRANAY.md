@@ -12,17 +12,25 @@ score. Written on branch `pranays-bs-approach`, all changes committed.
 |---|---|---|---|---|
 | — *(stock baseline)* | Original `bl_bbs` | 97.7411 | 39/40 (0.975) | 10.58 s/scenario |
 | `3aaaef3` | Real-FFT + 5-smooth padding speedup | 97.7411 *(identical)* | 39/40 *(identical)* | **3.69 s/scenario (≈2.9× faster)** |
-| `f5510de` | Coarse-to-fine yaw refinement | **99.5100** | **40/40 (1.000)** | 4.09 s/scenario (+11%) |
-| `2bb2460` | Diagnostic tooling (3 scripts) | — *(no runtime effect)* | — | — |
+| `f5510de` | Coarse-to-fine yaw refinement | 99.5100 | **40/40 (1.000)** | 4.09 s/scenario (+11%) |
+| `e50f5e0` | ICP crop radius 5 m → 10 m | **99.8070** | **40/40 (1.000)** | 4.20 s/scenario *(+2.7%, est.)* |
+| `2bb2460`, `aede91c` | Diagnostic tooling (5 scripts) | — *(no runtime effect)* | — | — |
 
-Net effect on the dev split we can see: **97.74 → 99.51 (+1.77 points), SR@fine 39/40 → 40/40.**
-The single remaining miss (scenario `000014`, a 110 m error worth 78% of all baseline loss) is
-fixed. Only one scenario (`000036`, a rotation-only 2.43° error) now holds most of the remaining
-0.49-point gap to a perfect 100.
+Net effect on the dev split we can see: **97.74 → 99.81 (+2.07 points), SR@fine 39/40 → 40/40.**
+
+Two failures were fixed, in order of what they were worth:
+- `000014` — the only *miss* (`SR@fine` failure), a 110 m error worth 78% of the stock baseline's
+  entire dev loss. Fixed by change 2 (yaw sampling).
+- `000036` — not a miss, but the largest *residual* (L 0.0978, i.e. ~half of everything left after
+  change 2). Fixed by change 3 (ICP crop radius): L 0.0034.
+
+Every scenario now sits within `e_t ≤ 1.6 cm` and `e_r ≤ 0.11°`; the worst remaining case is
+`000022` at L 0.0071, and the residual is spread thin rather than concentrated in one scenario.
 
 > Grading note: under the external weighting we were told applies (≈60% score, 20% reports, 20%
-> efficiency), change 1 raises the efficiency leg with zero score cost, and change 2 raises the
-> score leg by +1.77 for an 11% efficiency tax — both net-positive trades.
+> efficiency), change 1 raises the efficiency leg with zero score cost, change 2 buys +1.77 score
+> for an 11% efficiency tax, and change 3 buys a further +0.30 score for only 2.7% — all three are
+> net-positive trades.
 
 ---
 
@@ -56,12 +64,12 @@ hypothesis.
    is the best `(x, y)` for that yaw. The best over all 120 yaws wins.
 
 5. **Refinement.** The coarse winner is handed to **point-to-plane ICP** (`common/icp.py`,
-   Open3D): the map is cropped to a 5 m radius around the candidate (`ICP_CROP_RADIUS_M`), and
+   Open3D): the map is cropped to a 10 m radius around the candidate (`ICP_CROP_RADIUS_M`), and
    ICP aligns raw scan points to the map surface to recover sub-cell / sub-degree precision
    (≈30 iterations, `init_z = SENSOR_HEIGHT_M = 1.0`, the fixed rig height). Output
    `(x, y, yaw)` → submitted as a 3×4 pose with weight 1.0, rank `k=0`.
 
-Everything below changes steps 2/4 (speed) or step 4 (accuracy) of this pipeline.
+Everything below changes step 4 (speed) or steps 4–5 (accuracy) of this pipeline.
 
 ---
 
@@ -184,25 +192,132 @@ the measured +11% wall-clock.
 Regressions: **0**. Of the 40 scenarios, 17 shift by ≤ 1.6 cm / ≤ 0.1° (the fine pass correcting
 a sub-half-step yaw residual before ICP), and only `000014` moves materially (110 m → 2.5 mm).
 
-Remaining dev loss is now dominated by one scenario: `000036` (e_t 0.175 m, e_r **2.43°**,
-`L 0.0978`) — a *passing* fine result whose loss is almost purely rotational. It accounts for
-≈ half of the remaining 0.49-point gap to 100 (0.245 of the 0.49). The rest of the gap is spread
-across many tiny rotational residuals.
+Remaining dev loss is now dominated by one scenario: `000036` (`L 0.0978`, e_t 0.175 m,
+e_r 2.43°) — it was ≈ half of the remaining 0.49-point gap to 100. It is *not* a rotation-only
+error as it first appears: decomposing the remaining 0.19600 ΣL gives **translation 0.13604
+(69.4%) vs rotation 0.05996 (30.6%)**, and `000036`'s own loss splits 0.0614 translation /
+0.0365 rotation. Translation precision was therefore the real target — which is what change 3
+addresses.
 
 ---
 
-## Change 3 (`2bb2460`): Diagnostic tooling
+## Change 3 (`e50f5e0`): ICP crop radius 5 m → 10 m — the `000036` refinement fix
 
-**Files added:** `tools/diag_aliasing.py`, `tools/diag_fine_yaw.py`, `tools/diag_icp_rerank.py`
-(no runtime effect; analysis only). They share a faithful re-implementation of the `bl_bbs`
-coarse search (`CoarseSearch`) that keeps the *top distinct peaks* (merged across yaws by
-position) instead of just the argmax, plus `load_map_and_params` for one-click setup.
+**File changed:** `baselines/bl_bbs/run.py` — one constant (`ICP_CROP_RADIUS_M = 10.0`) plus a
+comment recording why.
+
+### Where the residual loss actually was
+After the yaw fix, `SR@fine` was already 40/40, so nothing was being *selected* wrongly: the
+remaining ΣL of 0.19600 was pure refinement error. Decomposing it showed **69.4% translation**
+(0.13604) vs 30.6% rotation (0.05996), with `e_t` at 1–2 cm on most scenarios and 0.175 m on
+`000036`. Both `e_t` and `e_r` come out of ICP, so refinement was where the remaining score lived.
+
+### What we tested first (all null results)
+A probe on the three worst scenarios (`000036`, `000027`, `000022`) compared refinement variants
+off the same seed:
+
+| Variant | Result |
+|---|---|
+| more ICP iterations (100 vs 30) | **no change** — ICP is not under-converged |
+| top-3 candidates, refine each, pick the best | **no change** — every candidate converges to the same pose |
+| multi-start seeds (±0.5/1/1.5°, ±0.25/0.5 m), pick by BEV score | **worse** (e_t 0.66 m on `000036`) |
+| **wider ICP crop (10 m vs 5 m)** | **`000036` L 0.0978 → 0.0034** |
+
+Two useful negatives: refining *more candidates* cannot help — selection is already perfect, so the
+problem is the quality of the refinement, not which candidate it starts from. And **BEV
+correlation score at a refined pose is not a reliable selector** (the worst variant scored
+*highest*), which is also why the earlier "pick by ICP fitness" idea failed (Change 4).
+
+### The cause
+Point-to-plane ICP is only constrained along directions where the local **surface normals** span
+several orientations. A 5 m disc around a warehouse pose is mostly one flat floor, so the solution
+is free to slide and rotate slightly — exactly `000036`'s 0.175 m / 2.43° signature. Widening the
+window pulls in racks, columns and walls at other orientations and pins the fit.
+
+### The trade — why 10 m and not 40 m
+Full dev sweep, with each scenario's SE(2) search cached so only crop+ICP re-runs per radius:
+
+| radius | score | meanL | SR@fine | miss | ICP ms/scenario |
+|---|---|---|---|---|---|
+| 5 m *(shipped)* | 99.510 | 0.00490 | 40/40 | 0 | 124 |
+| **10 m** | **99.807** | 0.00193 | 40/40 | 0 | 234 |
+| 15 m | 99.823 | 0.00177 | 40/40 | 0 | 459 |
+| 20 m | 99.839 | 0.00161 | 40/40 | 0 | 775 |
+| 25 m | 99.847 | 0.00153 | 40/40 | 0 | 1179 |
+| 30 m | 99.851 | 0.00149 | 40/40 | 0 | 1678 |
+| 40 m | 99.857 | 0.00143 | 40/40 | 0 | 2926 |
+
+The score curve is monotone with **no misses at any radius**, but ICP cost grows ≈ r² — the crop's
+point count drives both `estimate_normals` and the KD-tree on every iteration. 10 m is the **knee**:
+86% of the total available gain (+0.297 of +0.347) for +2.7% runtime. 10 → 20 m buys +0.032 score
+for +13% compute; 20 → 40 m buys +0.018 for +45%. Neither is worth it.
+
+**Why the knee and not the dev-best 40 m (overfitting note).** The parameter was chosen on the 40
+visible dev scenarios, so dev-tuning risk is real. Three things bound it: the gain is monotone
+*and broad* (27/40 scenarios improve at 10 m, 32/40 at 40 m — a mechanism, not a fluke); the whole
+5 → 40 m decision space spans only 0.347 points, so a wrong guess costs little (unlike the yaw fix,
+where being wrong cost a 110 m miss); and choosing the knee under a stated rule — *smallest radius
+that removes the under-constrained fits* — is a mechanism-based choice that happens to be cheap,
+whereas choosing the argmax *because* it maximizes dev is the overfit. The asymmetry favours
+caution: if the test optimum is larger we still bank most of the gain, while an over-large crop
+risks dragging in distractor geometry in an environment we have never seen.
+
+### Measured effect (official repo scorer, dev split, Track A)
+| | 5 m (before) | 10 m (after) |
+|---|---|---|
+| Headline score | 99.5100 | **99.8070** |
+| Total loss (ΣL) | 0.19600 | 0.07721 |
+| SR@fine / SR@coarse | 1.000 / 1.000 | **1.000 / 1.000** |
+| Worst case | `000036`: L 0.0978 | `000022`: L 0.0071 |
+| `000036` e_t / e_r / L | 0.1753 m / 2.431° / 0.09781 | **0.0094 m / 0.004° / 0.00335** |
+| Compute | 3.69 s/scenario | 4.20 s/scenario (+2.7%, est. from the ICP delta) |
+
+Per-case: **27 improved, 13 worse, 0 unchanged**. The 13 regressions are all rounding-level
+(+0.0003 … +0.0027) against wins up to −0.0945, and there are **no success regressions**. Largest
+gains after `000036`: `000038` (−0.0052), `000027` (−0.0037), `000002` (−0.0033), `000012`
+(−0.0033), `000025` (−0.0024). Largest regressions: `000039` (+0.0027), `000034` (+0.0014),
+`000023` (+0.0013). Every scenario now sits within `e_t ≤ 1.6 cm` and `e_r ≤ 0.11°`.
+
+### Worker-count caveat (measured)
+Wall-clock and CPU-time diverge once workers > 1:
+
+| workers | wall s/scenario | cpu_sec_total (40 scenarios) |
+|---|---|---|
+| 1 | 4.09 | 164 |
+| 4 | 2.18 | 284 |
+| 8 | 2.26 | 544 |
+
+CPU-seconds *rise* with worker count (the FFTs are memory-bandwidth bound and contend), so the
+8-worker wall-clock figure is a parallelism artifact, not a real efficiency gain. If the efficiency
+KPI is CPU-time, `--workers 1` is the honest configuration; if it is wall-clock, more workers help.
+Poses are identical at any worker count (`pool.map` preserves order; the search is deterministic).
+
+---
+
+## Change 4 (`2bb2460`, `aede91c`): Diagnostic tooling
+
+**Files added** (no runtime effect; analysis only): `tools/diag_aliasing.py`,
+`tools/diag_fine_yaw.py`, `tools/diag_icp_rerank.py` (commit `2bb2460`) and
+`tools/diag_icp_crop.py`, `tools/diag_band_weights.py` (commit `aede91c`). The first group shares a
+faithful re-implementation of the `bl_bbs` coarse search (`CoarseSearch`) that keeps the *top
+distinct peaks* (merged across yaws by position) instead of just the argmax, plus
+`load_map_and_params` for one-click setup; the second group sweeps one pipeline constant each.
 
 | Script | What it tests | Key finding |
 |---|---|---|
 | `diag_aliasing.py` | Per-scenario peak census + per-slice breakdown at each peak; ceiling-band "vote" at top-2 peaks | True bay is a runner-up peak (0.53% gap) for `000014`; ceiling re-weighting would break ~14 scenarios → rejected |
 | `diag_icp_rerank.py` | "Refine top-K coarse peaks by ICP, pick max fitness" over every dev scenario | Fixes `000014` but flips 9 correct scenarios → rejected |
-| `diag_fine_yaw.py` | Coarse argmax, then fine-yaw sweep (`argmax_at_yaw`: full re-correlation per fine yaw) | **Coarse-only 39/40; coarse+fine 40/40, 0 regressions** → validated the shipped fix |
+| `diag_fine_yaw.py` | Coarse argmax, then fine-yaw sweep (`argmax_at_yaw`: full re-correlation per fine yaw) | **Coarse-only 39/40; coarse+fine 40/40, 0 regressions** → validated change 2 |
+| `diag_icp_crop.py` | Radius sweep with the SE(2) search cached per scenario (one search, N radii) | **Found the 10 m knee and the ≈ r² cost curve** → validated change 3 |
+| `diag_band_weights.py` | Band weight vectors through the full pipeline | **No gain available** — see below |
+
+### Dead end: band re-weighting (`aede91c`)
+Re-weighting the 5 height bands cannot beat 99.81. Band weights only change *which* candidate wins
+the coarse search, and selection is already perfect (40/40), so there is no selection headroom left
+to win. The sweep agreed — measured alternatives (`1,1,1,1,1`, `1,1,1,3,3`, `1,2,2,1,1`,
+`2,2,1,1,1`) all landed within noise or worse — and the in-run control reproduced the shipped score
+exactly, confirming the harness. This is the general lesson of the whole refinement effort: **once
+selection is solved, only refinement accuracy can move the score.**
 
 ---
 
@@ -223,29 +338,39 @@ external grader. Per scenario:
 
 ### Reproduce
 ```bash
-# 1. inference (40 scenarios, sequential worker to keep RAM flat)
+# 1. inference (40 scenarios; --workers 1 for the honest CPU-time figure, 8 for wall-clock)
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/workspace" -w /workspace eternal-gloc-runtime \
   python3.12 baselines/bl_bbs/run.py --scenarios scenarios/dev/A --map map/prior_map.pcd \
-  --out submission_bl_bbs_fine.txt --workers 1
+  --out submission_bl_bbs_crop10.txt --workers 1
 
 # 2. official scoring
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/workspace" -w /workspace eternal-gloc-runtime \
-  python3.12 eval/score.py --submission submission_bl_bbs_fine.txt --gt scenarios/dev/gt/A.txt \
-  --track A --out-dir results --split dev --method bl_bbs_fineyaw
+  python3.12 eval/score.py --submission submission_bl_bbs_crop10.txt --gt scenarios/dev/gt/A.txt \
+  --track A --out-dir results --split dev --method bl_bbs_crop10
+
+# 3. (optional) re-derive the sweep findings
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/workspace" -w /workspace eternal-gloc-runtime \
+  python3.12 tools/diag_icp_crop.py --map map/prior_map.pcd --scenarios scenarios/dev/A \
+  --gt scenarios/dev/gt/A.txt --radii 5,10,15,20,25,30,40
 ```
 
-Measured run artifacts live under `results/dev_bl_bbs_*` (pre-fix) and
-`results/dev_bl_bbs_fineyaw_*` (post-fix); `submission_bl_bbs*.txt` at the repo root.
+Measured run artifacts: `results/dev_bl_bbs_*` (stock + speedup), `results/dev_bl_bbs_fineyaw_*`
+(change 2), `results/dev_bl_bbs_crop10*` (change 3); `submission_bl_bbs*.txt` at the repo root.
 
 ### Reproducibility / honesty caveats
 - All scores above are on the **dev split**, which we can see. The held-out test split is what
-  actually grades us, and we cannot observe it. Every parameter here (0.5° step, 4.5° window)
-  was chosen against dev; the yaw-fix in particular is principled (it eliminates a quantization
-  gap that exists for *any* scan), which gives us more confidence than a number tuned to `000014`
-  alone.
-- Compute is CPU-bound inside Docker (linux/amd64 under Rosetta). At `--workers 1` one host core
-  is pegged (shows in `top`/btop as the `com.apple.Virtualization` process, ~100% on one core,
-  host otherwise ~80% idle); peak RSS ≈ 1.8 GB/worker.
+  actually grades us, and we cannot observe it. Every parameter here (0.5° fine-yaw step, 4.5°
+  window, 10 m crop) was chosen against dev. Both accuracy fixes are nevertheless *mechanism*-based
+  rather than answer-based: the yaw pass removes a quantization gap that exists for any scan, and
+  the crop widening removes an under-constrained fit that exists wherever the neighbourhood is
+  dominated by one flat surface. Neither encodes which scenario is expected to be wrong.
+- Compute is CPU-bound inside Docker (linux/amd64 under Rosetta). At `--workers 1` one host core is
+  pegged (visible in `top`/btop as the `com.apple.Virtualization` process, ~100% on one core, host
+  otherwise ~80% idle). 8 workers *do* fit in the VM's ~7.75 GB (an earlier estimate of ~14 GB was
+  too pessimistic), but CPU-seconds inflate with parallelism — see the worker-count table above.
+- The memory-tight environment bit us once: a sweep container was OOM-killed (exit 137) while the
+  host had ~91 MB free, and killing the launching shell did **not** stop the container — only
+  `docker kill` (or the container exiting) does.
 
 ---
 
@@ -286,9 +411,14 @@ Measured run artifacts live under `results/dev_bl_bbs_*` (pre-fix) and
 | **ICP** | Iterative Closest Point: aligns two point sets by iterating nearest-neighbour + transform |
 | **point-to-plane ICP** | ICP variant minimizing distance of points to local surface planes — precise for LiDAR |
 | **fitness** | ICP's quality-of-alignment metric (higher = better); used only in the rejected rerank idea |
-| **crop radius** | Map points within 5 m of the candidate given to ICP |
-| **correspondence** | A matched query-point ↔ map-point pair during ICP |
-| **refine** | The post-search ICP step recovering sub-cell / sub-degree precision |
+| **crop radius** | Map points within 10 m of the candidate handed to ICP. Cost grows ≈ r² (124 ms/scenario at 5 m → 2926 ms at 40 m) because the crop's point count drives normal estimation and the KD-tree |
+| **surface normals** | The perpendicular direction of the local surface at each map point (`estimate_normals`, radius 0.5 m, ≤30 neighbours). Point-to-plane ICP minimises distance *along* them, so the fit is only constrained where they span several orientations |
+| **under-constrained fit** | A pose fit free to slide/rotate because its neighbourhood has one dominant surface orientation (e.g. a flat floor) — the 5 m crop's failure mode |
+| **correspondence** | A matched query-point ↔ map-point pair during ICP; only pairs within 0.3 m are counted |
+| **refine / refinement** | The post-search ICP step recovering sub-cell / sub-degree precision. Once selection is perfect, this is the only stage that can still move the score |
+| **knee (of a sweep curve)** | Where extra input stops paying for itself — 10 m here: 86% of the available gain for +2.7% runtime |
+| **parameter sweep** | Re-running the pipeline across a grid of one parameter's values to map score against cost (e.g. the crop-radius table) |
+| **wall-clock vs CPU-seconds** | Wall time is what you wait; CPU-seconds is total work across all cores. Parallelism lowers the former while raising the latter (memory-bandwidth contention), so which one an efficiency KPI measures matters |
 | **map frame vs world frame** | Internally the map is shifted so its min-corner is `(0,0)`; poses add `(x_min, y_min)` back on output |
 | **GT / ground truth** | The known correct pose (`scenarios/dev/gt/A.txt`) used to score |
 | **e_t / e_r** | Translation error (m) / rotation error (°) of the submitted pose vs GT |
