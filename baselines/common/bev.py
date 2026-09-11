@@ -218,3 +218,93 @@ def match_scan_to_map(scan_local: np.ndarray, map_points: np.ndarray,
                         [float(s[i, j]) for s in per_slice])
 
     return best
+
+
+def match_scan_to_map_topk(scan_local: np.ndarray, map_points: np.ndarray,
+                           length: float, width: float, slice_bands, slice_weights=None,
+                           resolution: float = 0.25, yaw_step_deg: float = 3.0,
+                           query_half_extent_m: float = 75.0,
+                           fine_yaw_step_deg: float = 0.5, fine_yaw_win_deg: float = 4.5,
+                           top_k: int = 3, per_yaw: int = 4, suppress_px: int = 8,
+                           cluster_px: int = 8):
+    """Exhaustive SE(2) match returning the top-K *distinct* bays instead of only the argmax.
+
+    Mirrors `match_scan_to_map`'s coarse pass, but keeps a per-yaw peak list (local
+    suppression), merges the same physical bay across neighbouring yaws by position, then runs
+    the coarse-to-fine yaw refinement around each surviving peak (translation free to move).
+    Returns a list of (x, y, yaw, score) sorted by score, best first.
+
+    The single-answer `match_scan_to_map` is unchanged; this is the top-K machinery behind
+    multi-hypothesis hedging / camera tie-breaking."""
+    weights = slice_weights or [1.0] * len(slice_bands)
+    map_grids = [rasterize_slice(map_points, 0.0, 0.0, length, width, resolution, z_lo, z_hi).grid
+                 for z_lo, z_hi in slice_bands]
+    nx, ny = map_grids[0].shape
+    ref_px = int(round(query_half_extent_m / resolution))
+    if ref_px >= min(nx, ny):
+        raise ValueError(f"query_half_extent_m={query_half_extent_m} doesn't fit inside the map grid")
+
+    qn = max(1, int(np.ceil(2 * query_half_extent_m / resolution)))
+    map_ffts = [precompute_map_fft(g, qn, qn) for g in map_grids]
+
+    def combined_at(yaw: float) -> np.ndarray:
+        """Weighted per-slice correlation summed over all slices at one yaw, as an (nx, ny)
+        score grid (the same quantity `match_scan_to_map` argmaxes over)."""
+        rotated = rotate_points_2d(scan_local, yaw)
+        combined = np.zeros((nx, ny), dtype=np.float32)
+        for (z_lo, z_hi), (map_f, map_shape), w in zip(slice_bands, map_ffts, weights):
+            query_grid = rasterize_slice(rotated, -query_half_extent_m, -query_half_extent_m,
+                                         length=2 * query_half_extent_m, width=2 * query_half_extent_m,
+                                         resolution=resolution, z_lo=z_lo, z_hi=z_hi).grid
+            full_corr, (qnx, qny) = correlate_translation_full_precomputed(query_grid, map_f, map_shape)
+            slice_scores = reference_point_scores(full_corr, qnx, qny, ref_px, ref_px, nx, ny)
+            combined += w * slice_scores
+        return combined
+
+    # coarse pass: raw peaks per yaw with local suppression (mirrors tools/diag_aliasing.py)
+    raw = []
+    for yaw in np.arange(0.0, 2 * np.pi, np.radians(yaw_step_deg)):
+        work = combined_at(yaw).copy()
+        for _ in range(per_yaw):
+            i, j = np.unravel_index(int(np.argmax(work)), work.shape)
+            sc = float(work[i, j])
+            if sc <= 0.0:
+                break
+            raw.append((sc, i, j, yaw))
+            i0, i1 = max(0, i - suppress_px), min(nx, i + suppress_px + 1)
+            j0, j1 = max(0, j - suppress_px), min(ny, j + suppress_px + 1)
+            work[i0:i1, j0:j1] = -np.inf
+
+    # merge the same physical bay across neighbouring yaws by grid position
+    raw.sort(key=lambda p: -p[0])
+    merged = []
+    for sc, i, j, yaw in raw:
+        if not any((m[1] - i) ** 2 + (m[2] - j) ** 2 <= cluster_px ** 2 for m in merged):
+            merged.append([sc, i, j, yaw])
+
+    # fine-yaw refinement around each surviving peak's yaw. The translation search is kept
+    # LOCAL (a window around the peak's coarse cell): a translation-free fine pass would let
+    # every peak converge onto the single global winner, collapsing distinct bays.
+    window_px = 12  # ~3 m at 0.25 m resolution; captures sub-degree yaw shift, never a bay jump
+    candidates = []
+    for sc, i, j, yaw in merged[:top_k]:
+        best = (i * resolution, j * resolution, float(yaw), sc)
+        if fine_yaw_step_deg and fine_yaw_step_deg > 0.0:
+            c_deg = np.degrees(yaw)
+            fine_yaws = np.arange(c_deg - fine_yaw_win_deg, c_deg + fine_yaw_win_deg
+                                  + fine_yaw_step_deg / 2, fine_yaw_step_deg)
+            fine_yaws = fine_yaws[np.abs(fine_yaws - c_deg) > 1e-9]
+            for yaw_deg in fine_yaws:
+                combined = combined_at(np.radians(yaw_deg))
+                i0, i1 = max(0, i - window_px), min(nx, i + window_px + 1)
+                j0, j1 = max(0, j - window_px), min(ny, j + window_px + 1)
+                local = combined[i0:i1, j0:j1]
+                li, lj = np.unravel_index(int(np.argmax(local)), local.shape)
+                i2, j2 = i0 + li, j0 + lj
+                sc2 = float(combined[i2, j2])
+                if sc2 > best[3]:
+                    best = (i2 * resolution, j2 * resolution, float(np.radians(yaw_deg)), sc2)
+        candidates.append(best)
+
+    candidates.sort(key=lambda c: -c[3])
+    return candidates
