@@ -15,7 +15,7 @@ score. Written on branch `pranays-bs-approach`, all changes committed.
 | `f5510de` | Coarse-to-fine yaw refinement | 99.5100 | **40/40 (1.000)** | 4.09 s/scenario (+11%) |
 | `e50f5e0` | ICP crop radius 5 m → 10 m | **99.8070** | **40/40 (1.000)** | 4.20 s/scenario *(+2.7%, est.)* |
 | `2bb2460`, `aede91c` | Diagnostic tooling (5 scripts) | — *(no runtime effect)* | — | — |
-| `pending` | Orientation-pruned yaw search | 99.8070 *(identical)* | 40/40 *(identical)* | **1.51 s/scenario (≈3.6× faster)** |
+| `d0cf5f0` | Orientation-pruned yaw search | 99.8070 *(identical)* | 40/40 *(identical)* | **1.51 s/scenario (≈3.6× faster)** |
 
 Net effect on the dev split we can see: **97.74 → 99.81 (+2.07 points), SR@fine 39/40 → 40/40.**
 Compute over the same arc: **10.58 → 1.51 s/scenario (7.0×)**, the last 3.6× of it at byte-identical output.
@@ -323,7 +323,7 @@ selection is solved, only refinement accuracy can move the score.**
 
 ---
 
-## Change 5 (`pending`): Orientation-pruned yaw search — 120 hypotheses → 4
+## Change 5 (`d0cf5f0`): Orientation-pruned yaw search — 120 hypotheses → 4
 
 **Files changed:**
 - **NEW** `baselines/common/orientation.py` — the wall-normal estimator (no dependency on the map).
