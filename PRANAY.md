@@ -15,8 +15,10 @@ score. Written on branch `pranays-bs-approach`, all changes committed.
 | `f5510de` | Coarse-to-fine yaw refinement | 99.5100 | **40/40 (1.000)** | 4.09 s/scenario (+11%) |
 | `e50f5e0` | ICP crop radius 5 m → 10 m | **99.8070** | **40/40 (1.000)** | 4.20 s/scenario *(+2.7%, est.)* |
 | `2bb2460`, `aede91c` | Diagnostic tooling (5 scripts) | — *(no runtime effect)* | — | — |
+| `pending` | Orientation-pruned yaw search | 99.8070 *(identical)* | 40/40 *(identical)* | **1.51 s/scenario (≈3.6× faster)** |
 
 Net effect on the dev split we can see: **97.74 → 99.81 (+2.07 points), SR@fine 39/40 → 40/40.**
+Compute over the same arc: **10.58 → 1.51 s/scenario (7.0×)**, the last 3.6× of it at byte-identical output.
 
 Two failures were fixed, in order of what they were worth:
 - `000014` — the only *miss* (`SR@fine` failure), a 110 m error worth 78% of the stock baseline's
@@ -321,6 +323,146 @@ selection is solved, only refinement accuracy can move the score.**
 
 ---
 
+## Change 5 (`pending`): Orientation-pruned yaw search — 120 hypotheses → 4
+
+**Files changed:**
+- **NEW** `baselines/common/orientation.py` — the wall-normal estimator (no dependency on the map).
+- `baselines/common/bev.py` — **one** opt-in kwarg on `match_scan_to_map` (`yaw_candidates_deg`).
+- `baselines/bl_bbs/run.py` — map normal computed once, per-scan confidence gate, `--no-orient-prune`.
+- **NEW** `baselines/common/test_orientation.py` (10 tests), `tools/diag_orient_prune.py`.
+
+### The observation
+
+Change 4 states the lesson of the whole refinement effort: *once selection is solved, only
+refinement accuracy can move the score.* That kills the accuracy angle — but it leaves the
+**cost** of solving selection untouched. The coarse pass evaluates 120 yaw hypotheses because
+yaw is unknown, and that loop is the runtime.
+
+It is far more redundant than it looks. This is a Manhattan warehouse: the map's walls fall into
+two orthogonal families. Match **one** dominant wall normal and the scan's yaw is pinned to
+within a multiple of 90° — four hypotheses, not 120.
+
+### The method
+
+Project mid-height points onto `u(α) = (cos α, sin α)`, histogram the projection at 0.25 m bins,
+and score how concentrated it is: `Σh²/N²` ("peakiness"). Sliding *along* a wall doesn't change
+the projection onto that wall's normal, so when `u(α)` is perpendicular to a wall every point on
+it collapses into one bin and the score spikes. **The argmax over α is a wall-normal direction.**
+This is a 1-D Hough/Radon peak, not a new algorithm.
+
+Three properties make it a usable yaw sensor: it is **rotation-equivariant** (rotating the world
+by θ moves the peak by exactly θ), **translation-robust** (a translation adds a constant to every
+projection, and the minimum is subtracted before binning), and **defined mod 180** (projecting
+onto `u(α)` and `u(α+180)` gives the same histogram mirrored).
+
+Floor and ceiling are excluded first: they are horizontal planes, orientationless in BEV, and
+~97% of the points, so leaving them in drowns the wall signal.
+
+### The sign of `base`, which is the easy thing to get backwards
+
+`rotate_points_2d` applies `R(θ) = [[cos θ, −sin θ], [sin θ, cos θ]]`, and the GT convention in
+`scenarios/dev/gt/A.txt` is the same CCW matrix with `yaw = atan2(r21, r11)`. So
+`world = R(yaw_true) · scan`, and a normal `u(a_scan)` in the scan frame appears in the map frame
+at `a_scan + yaw_true`, giving `a_scan + yaw_true ≡ a_map (mod 180)` and therefore
+
+```
+base = (a_map − a_scan)  mod 90          candidates = base + k·90°,  k = 0..3
+```
+
+mod 90 rather than 180 because the estimator may lock onto *either* of the map's two orthogonal
+families (and either of the scan's), so the family assignment is unknown.
+
+**The four-fold spacing does not absorb a sign error.** `{θ ≡ base}` equals `{θ ≡ −base}` only
+when `2·base ≡ 0 (mod 90)`, i.e. `base ∈ {0°, 45°}`. Real `base` values sit near 0.275°, so the
+two candidate sets are disjoint and a flipped subtraction is a silent miss, not a relabelling.
+`test_yaw_candidates_recover_a_known_scan_rotation` pins this against a known nonzero rotation;
+`test_yaw_candidates_sign_is_not_absorbed_by_the_90_degree_spacing` proves that test has teeth.
+
+### Why this is safe: both estimates are gated, and failing closed costs almost nothing
+
+A bad pair of normals puts all four candidates in the wrong place — strictly worse than paying
+for the sweep. So every estimate is gated, and any failure falls back to the full 120-yaw sweep,
+which is exactly the shipped behaviour. A failed gate therefore costs only the estimate itself
+(**map 0.23 s once + ~13 ms per scan**).
+
+| Level | Check | Threshold | Observed on dev |
+|---|---|---|---|
+| Map (once) | `peakiness(peak) / median` | 2.0 | 15.0× |
+| Map (once) | orthogonal family `(+90°) / median` — tests the map really is Manhattan | 2.0 | 6.9× |
+| Scan (per scenario) | `peakiness(peak) / median` | 2.0 | min 3.10, median 7.24 |
+| Scan (per scenario) | mid-height point count | 200 | min 6 641 |
+
+The orthogonal-family check is what makes the mod-90 assumption *explicit*: if the map is not
+Manhattan, `base + k·90` is meaningless and pruning must be off. A single wall family scores 0.73
+there, so the check separates cleanly.
+
+Two calibration notes, both written after measuring rather than before:
+
+- The contrast threshold was **raised from a first guess of 3.0 down to 2.0** once the data came
+  in. On the 40 dev scans, contrast barely predicts the estimator's error at all — the
+  *lowest*-contrast scan (3.10) errs 0.38°, while the *worst* error (0.60°) sits at contrast 4.23.
+  A threshold just under the dev minimum would have bought no accuracy while making fallbacks
+  likely on a site that is merely a little less tidy. 2.0 sits in the empty band between
+  "no structure" (a uniform disc scores 1.01, a uniform box 1.06) and "structure" (two walls
+  under 200% additive clutter still score 5.5). `test_gate_threshold_separates_degenerate_from_structured`
+  fails if anyone pushes it back up toward the dev range.
+- **Deliberately not included:** any check that compares candidate scores against a threshold.
+  Absolute scores are not comparable across different candidate sets, and answer-dependent tuning
+  is what sank the hedging and ICP-rerank ideas in Change 2.
+
+### Measured effect
+
+Search-level, all 40 dev scenarios, `tools/diag_orient_prune.py`:
+
+| | score | ΣL | SR@fine | SR@coarse | correlates | search |
+|---|---|---|---|---|---|---|
+| 120-yaw coarse | 99.8070 | 0.07722 | 40/40 | 40/40 | 27 600 | 239.5 s |
+| 4-candidate coarse | **99.8070** | **0.07722** | **40/40** | **40/40** | **4 400** | **70.2 s** |
+
+**6.27× fewer correlates, 3.41× faster search, identical score.** Per-scenario loss: **0 better,
+0 worse, 40 equal.** Branch divergences (>45° between the two configs' winners): **0**. The truth
+landed within the candidate set to a median of 0.275° / p90 0.383° / max 0.598°.
+
+End-to-end, `eval/score.py`, `--workers 1`, baseline run via `--no-orient-prune`:
+
+| | headline | SR@fine | SR@coarse | wall | CPU |
+|---|---|---|---|---|---|
+| 120-yaw (`--no-orient-prune`) | 99.81 | 1.000 | 1.000 | 5.49 s/scenario | 217 s |
+| 4-candidate | **99.81** | **1.000** | **1.000** | **1.51 s/scenario** | **58 s** |
+
+**3.64× wall-clock, 3.74× CPU-seconds.** All 40 scenarios pruned; 0 fell back. And the parity is
+the strongest form available: the two `submission.txt` files are **byte-for-byte identical**, and
+so are the per-scenario `stats.csv` files. Not "within tolerance" — the same bytes.
+
+### What this change is NOT
+
+It is **not** an accuracy change. The accuracy win it originally carried — recovering `000014` —
+is already banked by Change 2, and Change 4 established there is no selection headroom left. This
+change buys compute only, and is honest about it. The score is identical because it *should* be:
+the estimator's only job is to make sure the 4 yaws that get tested include the right one.
+
+### Honest caveats
+
+- **Dev is one site.** Byte-identical output on 40 scenarios at one warehouse is strong evidence
+  of *parity*; it is not evidence that the Manhattan assumption holds at the graded site. A
+  diagonal-aisle or cross-dock layout is the failure case, and the map-level Manhattan gate is
+  the only defence, checked once on the prior map.
+- **The gate never fired on dev** (lowest scan contrast 3.10 vs threshold 2.0), so the fallback
+  path is exercised by the unit tests and by `ci/smoke_test.sh`, not by the dev split. That CI
+  fixture is a free end-to-end fallback test: its map is two blobs at z≈0.5 and z≈10.5, so its
+  0.2–0.8 mid-height band is *empty* and the gate fires. `test_ci_smoke_fixture_geometry_fails_the_gate`
+  pins that so nobody "fixes" the smoke run by widening the band.
+- **The estimator's residual (median 0.275°) is dev-only evidence.** It is comfortably inside the
+  ±4.5° fine window that absorbs it, but that margin is measured at one site.
+- **The next bottleneck is no longer the yaw loop.** Measured after pruning: of the remaining
+  1.21 s search, **0.67 s (55%) is map grid rasterization** (`bev.py:169-170`), which is
+  loop-invariant and recomputed on every call — the same redundancy `precompute_map_fft` already
+  fixes one line later. Hoisting it is bit-exact, needs no estimator and no gate, and would give
+  a further **2.2×** on the search. Left as a separate change rather than folded in here, since
+  one change at a time is what makes each measurement attributable.
+
+---
+
 ## How results are measured (the repo's own scoring)
 
 The "raw scoring the repo uses" is `eval/score.py` (formulas in `eval/metrics.py`), not any
@@ -352,10 +494,17 @@ docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/workspace" -w /workspace et
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/workspace" -w /workspace eternal-gloc-runtime \
   python3.12 tools/diag_icp_crop.py --map map/prior_map.pcd --scenarios scenarios/dev/A \
   --gt scenarios/dev/gt/A.txt --radii 5,10,15,20,25,30,40
+
+# 4. A/B the orientation pruning: baseline is the same command with --no-orient-prune
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/workspace" -w /workspace eternal-gloc-runtime \
+  python3.12 tools/diag_orient_prune.py --map map/prior_map.pcd --scenarios scenarios/dev/A \
+  --gt scenarios/dev/gt/A.txt --out results/orient_prune.json
 ```
 
 Measured run artifacts: `results/dev_bl_bbs_*` (stock + speedup), `results/dev_bl_bbs_fineyaw_*`
-(change 2), `results/dev_bl_bbs_crop10*` (change 3); `submission_bl_bbs*.txt` at the repo root.
+(change 2), `results/dev_bl_bbs_crop10*` (change 3), `results/dev_orient_{baseline,pruned}_*`
+(change 5 A/B), `results/orient_prune.json` (change 5 per-scenario detail);
+`submission_bl_bbs*.txt` and `submission_orient_{baseline,pruned}.txt` at the repo root.
 
 ### Reproducibility / honesty caveats
 - All scores above are on the **dev split**, which we can see. The held-out test split is what
@@ -387,6 +536,14 @@ Measured run artifacts: `results/dev_bl_bbs_*` (stock + speedup), `results/dev_b
 | **ceiling band** | Top-most slice (lamps / HVAC / ceiling surfaces), the distinctive structure used to break ties |
 | **SE(2)** | The group of 2-D rigid motions `(x, y, yaw)` a floor robot can take |
 | **yaw** | Rotation about the vertical (z) axis, in degrees/radians; the only rotation a floor robot has |
+| **peakiness** | `Σh²/N²` of a 1-D projection histogram — 1.0 if every point landed in one bin, ~1/nbins if they spread evenly. A scale-free "how concentrated is this" score |
+| **wall normal** | The direction perpendicular to a wall; in BEV, what peakiness spikes at. Defined mod 180 (a line has no arrow) |
+| **Manhattan assumption** | The building's walls fall into two orthogonal families. It is what makes the yaw recoverable only mod 90, and it is the load-bearing assumption behind Change 5 |
+| **mod-90 family** | The two orthogonal wall families are indistinguishable to a normal-direction test, so yaw is pinned to `base + k·90°`, k = 0..3 — 4 candidates rather than 120 hypotheses |
+| **orientation gate / fallback** | The confidence test on each wall-normal estimate. Failing it silently reverts to the full 120-yaw sweep, so a failed gate costs only the estimate itself |
+| **mid-height band** | The 0.2–0.8 slice of a cloud's own z-extent; excludes floor and ceiling, which are orientationless in BEV and ~97% of the points |
+| **Hough / Radon transform** | Classic line detection by projecting onto many directions and looking for concentration. Peakiness is its 1-D form; we only need the single strongest direction |
+| **orientation pruning** | Change 5: replacing the 120-hypothesis coarse yaw grid with 4 candidates derived from matching wall normals |
 | **pose / 3×4 matrix** | Position + orientation; stored as a 3×4 (or 4×4) homogeneous transform |
 | **prior map** | The pre-scanned reference point cloud of the whole facility we localize inside |
 | **query / scan** | The current LiDAR measurement we are trying to place on the map |

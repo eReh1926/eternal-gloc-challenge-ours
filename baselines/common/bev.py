@@ -153,7 +153,8 @@ def match_scan_to_map(scan_local: np.ndarray, map_points: np.ndarray,
                        length: float, width: float, slice_bands, slice_weights=None,
                        resolution: float = 0.25, yaw_step_deg: float = 3.0,
                        query_half_extent_m: float = 75.0,
-                       fine_yaw_step_deg: float = None, fine_yaw_win_deg: float = 4.5):
+                       fine_yaw_step_deg: float = None, fine_yaw_win_deg: float = 4.5,
+                       yaw_candidates_deg: np.ndarray = None):
     """Exhaustive SE(2) correlative match. Returns (best_x, best_y, best_yaw, best_score,
     per_slice_scores_at_best); per_slice_scores lets a caller print the "ceiling saves you"
     breakdown.
@@ -164,7 +165,14 @@ def match_scan_to_map(scan_local: np.ndarray, map_points: np.ndarray,
     one (scenario 000014). Passing a nonzero `fine_yaw_step_deg` enables a second pass that
     re-correlates at fine yaw steps across a +-`fine_yaw_win_deg` window centred on the coarse
     winner (translation free to move), keeping the best of the two passes. Default None keeps
-    the single coarse pass, so existing callers and baselines are unaffected."""
+    the single coarse pass, so existing callers and baselines are unaffected.
+
+    `yaw_candidates_deg` replaces that coarse grid outright with an explicit set of yaw
+    hypotheses, in degrees. It exists so a caller that already knows where the yaw is -- see
+    `common.orientation`, which pins it to four 90-deg-spaced candidates in a Manhattan
+    building -- can skip the exhaustive sweep rather than pay for it. Default None keeps the
+    `yaw_step_deg` grid, so this is opt-in and no existing caller changes behaviour. The fine
+    pass, if enabled, still runs unchanged around whichever coarse yaw wins."""
     weights = slice_weights or [1.0] * len(slice_bands)
     map_grids = [rasterize_slice(map_points, 0.0, 0.0, length, width, resolution, z_lo, z_hi).grid
                  for z_lo, z_hi in slice_bands]
@@ -173,7 +181,17 @@ def match_scan_to_map(scan_local: np.ndarray, map_points: np.ndarray,
     if ref_px >= min(nx, ny):
         raise ValueError(f"query_half_extent_m={query_half_extent_m} doesn't fit inside the map grid")
 
-    yaws = np.arange(0.0, 2 * np.pi, np.radians(yaw_step_deg))
+    if yaw_candidates_deg is None:
+        yaws = np.arange(0.0, 2 * np.pi, np.radians(yaw_step_deg))
+    else:
+        yaws = np.radians(np.asarray(yaw_candidates_deg, dtype=np.float64))
+        # An empty or non-finite candidate set would leave `best` at -inf and hand the caller
+        # per_slice=None -- a crash several frames later in the reporting loop rather than
+        # here. Pruning is an optimisation, so it must fail loudly and locally: a caller that
+        # cannot produce candidates should pass None and take the yaw_step_deg grid instead.
+        if yaws.size == 0 or not np.all(np.isfinite(yaws)):
+            raise ValueError("yaw_candidates_deg must be non-empty and finite; "
+                             "pass None to fall back to the yaw_step_deg grid")
     best = (0.0, 0.0, 0.0, -np.inf, None)
 
     # every query grid has the same shape regardless of yaw, so each slice's
