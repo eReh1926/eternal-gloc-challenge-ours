@@ -25,6 +25,7 @@ from PIL import Image
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from common.bev import build_slice_bands, match_scan_to_map_topk
 from common.icp import refine_pose, crop_map_near
+from common.orientation import dominant_normal, yaw_candidates_deg
 from common.submission_writer import (
     SubmissionWriter, write_submission_meta, pose_matrix_from_xy_yaw, WEIGHT_DECIMALS,
 )
@@ -54,6 +55,23 @@ TIE_MARGIN = 0.02
 IMAGE_CONF_FLOOR = 0.001   # image edge density below which the camera is deemed blank/untrusted
 CAMERA_GAP = 0.05          # min edge-agreement gap for the camera to break the tie on its own
 
+# Orientation-pruned yaw search (from pranays Change 5): in a Manhattan building the coarse
+# 120-yaw grid is redundant, so match the map's and the scan's dominant wall normal and test 4
+# 90-deg-spaced candidates instead. Every estimate is gated and falls back to the full sweep.
+ORIENT_PRUNE = True
+ORIENT_MAP_SUBSAMPLE_CAP = 200_000
+ORIENT_MAP_SUBSAMPLE_SEED = 0
+
+
+def _pruned_yaws(scan, map_orientation):
+    """This scan's four 90-deg-spaced yaw hypotheses, or None for the full coarse sweep."""
+    if map_orientation is None:
+        return None
+    scan_orientation = dominant_normal(scan)
+    if not scan_orientation.ok:
+        return None
+    return yaw_candidates_deg(map_orientation.normal_deg, scan_orientation.normal_deg)
+
 
 def camera_edge_score(original_map, x_world, y_world, yaw, z, T_base_camera, K, width, height,
                       image_edges):
@@ -71,13 +89,15 @@ def camera_edge_score(original_map, x_world, y_world, yaw, z, T_base_camera, K, 
 
 
 def run_scenario(scenario_dir, map_points, original_map, x_min, y_min, length, width,
-                 slice_bands, slice_weights, query_half_extent_m):
+                 slice_bands, slice_weights, query_half_extent_m, map_orientation=None):
     scan = np.asarray(o3d.io.read_point_cloud(os.path.join(scenario_dir, "lidar.pcd")).points)
 
+    yaw_candidates = _pruned_yaws(scan, map_orientation)
     topk = match_scan_to_map_topk(
         scan, map_points, length, width, slice_bands, slice_weights,
         resolution=RESOLUTION_M, yaw_step_deg=YAW_STEP_DEG, query_half_extent_m=query_half_extent_m,
-        fine_yaw_step_deg=FINE_YAW_STEP_DEG, fine_yaw_win_deg=FINE_YAW_WIN_DEG, top_k=TOP_K)
+        fine_yaw_step_deg=FINE_YAW_STEP_DEG, fine_yaw_win_deg=FINE_YAW_WIN_DEG, top_k=TOP_K,
+        yaw_candidates_deg=yaw_candidates)
 
     refined = []
     for x, y, yaw, score in topk:
@@ -97,7 +117,7 @@ def run_scenario(scenario_dir, map_points, original_map, x_min, y_min, length, w
 
     if s1 is None or margin >= TIE_MARGIN:
         # LiDAR confident -> single answer (identical to bl_bbs)
-        return [{"T": pose(refined[0]), "w": 1.0}]
+        return [{"T": pose(refined[0]), "w": 1.0}], yaw_candidates is not None
 
     # near-tie: consult the camera, else hedge
     with open(os.path.join(scenario_dir, "camera_info.json")) as f:
@@ -118,35 +138,38 @@ def run_scenario(scenario_dir, map_points, original_map, x_min, y_min, length, w
     if edge_density >= IMAGE_CONF_FLOOR and abs(v[0] - v[1]) >= CAMERA_GAP:
         # camera confidently breaks the tie -> commit to the camera's choice
         pick = 0 if v[0] > v[1] else 1
-        return [{"T": pose(refined[pick]), "w": 1.0}]
+        return [{"T": pose(refined[pick]), "w": 1.0}], yaw_candidates is not None
 
     # hedge: split weight by correlation score (a near-tie -> ~50/50)
     w0 = round(s0 / (s0 + s1), WEIGHT_DECIMALS)
     w1 = round(1.0 - w0, WEIGHT_DECIMALS)
-    return [{"T": pose(refined[0]), "w": w0}, {"T": pose(refined[1]), "w": w1}]
+    return ([{"T": pose(refined[0]), "w": w0}, {"T": pose(refined[1]), "w": w1}],
+            yaw_candidates is not None)
 
 
 _CTX = {}
 
 
 def _init_worker(map_path, x_min, y_min, length, width, slice_bands, slice_weights,
-                 query_half_extent_m, scenarios):
+                 query_half_extent_m, scenarios, map_orientation):
     map_pcd = o3d.io.read_point_cloud(map_path)
     world = np.asarray(map_pcd.points)
     _CTX.update(scenarios=scenarios,
                  map_points=world - np.array([x_min, y_min, 0.0]),
                  original_map=world, x_min=x_min, y_min=y_min,
                  length=length, width=width, slice_bands=slice_bands,
-                 slice_weights=slice_weights, query_half_extent_m=query_half_extent_m)
+                 slice_weights=slice_weights, query_half_extent_m=query_half_extent_m,
+                 map_orientation=map_orientation)
 
 
 def _run_one(scenario_id):
     t0 = time.time()
-    hyps = run_scenario(
+    hyps, pruned = run_scenario(
         os.path.join(_CTX["scenarios"], scenario_id), _CTX["map_points"], _CTX["original_map"],
         _CTX["x_min"], _CTX["y_min"], _CTX["length"], _CTX["width"],
-        _CTX["slice_bands"], _CTX["slice_weights"], _CTX["query_half_extent_m"])
-    return scenario_id, hyps, time.time() - t0
+        _CTX["slice_bands"], _CTX["slice_weights"], _CTX["query_half_extent_m"],
+        _CTX["map_orientation"])
+    return scenario_id, hyps, pruned, time.time() - t0
 
 
 def main():
@@ -155,6 +178,8 @@ def main():
     parser.add_argument("--map", required=True)
     parser.add_argument("--out", required=True)
     parser.add_argument("--workers", type=int, default=0)
+    parser.add_argument("--no-orient-prune", action="store_true",
+                        help="disable orientation-pruned yaw search (full 120-yaw sweep)")
     args = parser.parse_args()
 
     map_pcd = o3d.io.read_point_cloud(args.map)
@@ -166,13 +191,28 @@ def main():
     slice_bands, slice_weights = build_slice_bands(z_min, z_max)
     query_half_extent_m = min(75.0, min(length, width) / 2.5)
 
+    # Estimate the map's dominant wall normal ONCE (never per scenario). A gate failure or a
+    # non-Manhattan map disables pruning, which falls back to the full 120-yaw sweep.
+    map_orientation = dominant_normal(
+        map_points, max_points=ORIENT_MAP_SUBSAMPLE_CAP,
+        seed=ORIENT_MAP_SUBSAMPLE_SEED) if (ORIENT_PRUNE and not args.no_orient_prune) else None
+    if map_orientation is not None:
+        if map_orientation.ok and map_orientation.is_manhattan:
+            print(f"map wall normal {map_orientation.normal_deg:.1f} deg (contrast "
+                  f"{map_orientation.contrast:.1f}x, orthogonal {map_orientation.orthogonal_contrast:.1f}x)")
+        else:
+            print(f"orientation pruning off: map normal contrast {map_orientation.contrast:.1f}x "
+                  f"with orthogonal family {map_orientation.orthogonal_contrast:.1f}x "
+                  f"does not clear the gate")
+            map_orientation = None
+
     scenario_ids = sorted(d for d in os.listdir(args.scenarios)
                            if os.path.isdir(os.path.join(args.scenarios, d)))
 
     workers = args.workers if args.workers > 0 else (os.cpu_count() or 1)
     workers = max(1, min(workers, len(scenario_ids)))
     init_args = (args.map, x_min, y_min, length, width, slice_bands, slice_weights,
-                 query_half_extent_m, args.scenarios)
+                 query_half_extent_m, args.scenarios, map_orientation)
 
     writer = SubmissionWriter(args.out)
     t_start = time.time()
@@ -185,11 +225,13 @@ def main():
             results = pool.map(_run_one, scenario_ids)
 
     cpu_sec_total = sum(r[-1] for r in results)
-    for scenario_id, hyps, elapsed in results:
+    n_pruned = sum(1 for r in results if r[-2])
+    for scenario_id, hyps, pruned, elapsed in results:
         for k, h in enumerate(hyps):
             writer.add(scenario_id, h["T"], weight=h["w"], k=k)
         ws = ",".join(f"{h['w']:.4f}" for h in hyps)
-        print(f"{scenario_id}: {len(hyps)} hypothesis(es), weights=[{ws}] ({elapsed:.1f}s)")
+        print(f"{scenario_id}: {len(hyps)} hypothesis(es), weights=[{ws}] "
+              f"{'pruned' if pruned else 'full-sweep'} ({elapsed:.1f}s)")
 
     writer.write()
     write_submission_meta(
@@ -198,6 +240,9 @@ def main():
                 "fine_yaw_step_deg": FINE_YAW_STEP_DEG, "fine_yaw_win_deg": FINE_YAW_WIN_DEG,
                 "top_k": TOP_K, "tie_margin": TIE_MARGIN,
                 "image_conf_floor": IMAGE_CONF_FLOOR, "camera_gap": CAMERA_GAP,
+                "orient_prune": map_orientation is not None, "orient_pruned_scenarios": n_pruned,
+                "orient_map_subsample_cap": ORIENT_MAP_SUBSAMPLE_CAP,
+                "orient_map_subsample_seed": ORIENT_MAP_SUBSAMPLE_SEED,
                 "workers": workers, "cpu_sec_total": cpu_sec_total},
         n_scenarios=len(scenario_ids))
     print(f"wrote {args.out} ({len(scenario_ids)} scenarios)")

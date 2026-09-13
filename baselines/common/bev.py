@@ -244,7 +244,7 @@ def match_scan_to_map_topk(scan_local: np.ndarray, map_points: np.ndarray,
                            query_half_extent_m: float = 75.0,
                            fine_yaw_step_deg: float = 0.5, fine_yaw_win_deg: float = 4.5,
                            top_k: int = 3, per_yaw: int = 4, suppress_px: int = 8,
-                           cluster_px: int = 8):
+                           cluster_px: int = 8, yaw_candidates_deg: np.ndarray = None):
     """Exhaustive SE(2) match returning the top-K *distinct* bays instead of only the argmax.
 
     Mirrors `match_scan_to_map`'s coarse pass, but keeps a per-yaw peak list (local
@@ -279,9 +279,18 @@ def match_scan_to_map_topk(scan_local: np.ndarray, map_points: np.ndarray,
             combined += w * slice_scores
         return combined
 
-    # coarse pass: raw peaks per yaw with local suppression (mirrors tools/diag_aliasing.py)
+    # coarse pass: raw peaks per yaw with local suppression (mirrors tools/diag_aliasing.py).
+    # `yaw_candidates_deg` (see common.orientation) replaces the full yaw_step_deg grid with an
+    # explicit candidate set; None keeps the exhaustive sweep.
+    if yaw_candidates_deg is None:
+        yaws = np.arange(0.0, 2 * np.pi, np.radians(yaw_step_deg))
+    else:
+        yaws = np.radians(np.asarray(yaw_candidates_deg, dtype=np.float64))
+        if yaws.size == 0 or not np.all(np.isfinite(yaws)):
+            raise ValueError("yaw_candidates_deg must be non-empty and finite; "
+                             "pass None to fall back to the yaw_step_deg grid")
     raw = []
-    for yaw in np.arange(0.0, 2 * np.pi, np.radians(yaw_step_deg)):
+    for yaw in yaws:
         work = combined_at(yaw).copy()
         for _ in range(per_yaw):
             i, j = np.unravel_index(int(np.argmax(work)), work.shape)
