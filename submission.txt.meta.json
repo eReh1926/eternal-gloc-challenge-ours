@@ -1,0 +1,27 @@
+{
+  "method_name": "bl_bbs",
+  "runtime_sec_total": 228.53003668785095,
+  "n_scenarios": 190,
+  "runtime_sec_per_scenario": 1.202789666778163,
+  "peak_rss_mb": 2438.8515625,
+  "machine": {
+    "cpu": "x86_64",
+    "platform": "Linux-6.18.33.2-microsoft-standard-WSL2-x86_64-with-glibc2.39"
+  },
+  "params": {
+    "resolution_m": 0.25,
+    "yaw_step_deg": 3.0,
+    "fine_yaw_step_deg": 0.5,
+    "fine_yaw_win_deg": 4.5,
+    "icp_crop_radius_m": 10.0,
+    "slice_weights": [
+      1.0,
+      1.0,
+      1.0,
+      2.0,
+      2.0
+    ],
+    "workers": 8,
+    "cpu_sec_total": 1696.8934547901154
+  }
+}

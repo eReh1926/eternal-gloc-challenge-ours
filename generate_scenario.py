@@ -2,6 +2,7 @@ import open3d as o3d
 import numpy as np
 import json
 import os
+import time
 
 def write_scenario_metadata(scenario_dir: str, scenario_id: str):
     """Writes the required metadata and calibration JSON files to the scenario folder."""
@@ -150,10 +151,12 @@ def batch_generate_scenarios(map_path: str, base_dir: str, num_scenarios: int = 
     for i in range(start_index, start_index + num_scenarios):
         scenario_id = f"{i:06d}"
         
-        # Bounding box derived from tracking diagnostics
-        rand_x = np.random.uniform(0.3, 161.0)
-        rand_y = np.random.uniform(0.3, 97.8)
+        # Bounding box derived dynamically from the map points (with a small margin to stay inside)
+        x_min, x_max = map_pts[:, 0].min(), map_pts[:, 0].max()
+        y_min, y_max = map_pts[:, 1].min(), map_pts[:, 1].max()
         
+        rand_x = np.random.uniform(x_min + 1.0, x_max - 1.0)
+        rand_y = np.random.uniform(y_min + 1.0, y_max - 1.0)
         # Randomize Yaw for a full 360-degree spread
         rand_yaw = np.random.uniform(0.0, 2 * np.pi)
         
@@ -172,10 +175,13 @@ def batch_generate_scenarios(map_path: str, base_dir: str, num_scenarios: int = 
 
 
 if __name__ == "__main__":
+    # Forces a unique, time-based seed for every script execution
+    np.random.seed(int(time.time()))
+
     # Point base_dir to scenarios/dev so it writes straight to your existing evaluation folder
     batch_generate_scenarios(
         map_path="map/prior_map.pcd",
         base_dir="scenarios/dev", 
-        num_scenarios=600,
-        start_index=190
+        num_scenarios=40,
+        start_index=0
     )
