@@ -2,7 +2,7 @@ import numpy as np
 
 from bev import (
     rasterize_slice, rotate_points_2d, correlate_translation_full,
-    reference_point_scores, match_scan_to_map,
+    reference_point_scores, match_scan_to_map, match_scan_to_map_topk,
 )
 
 
@@ -68,3 +68,32 @@ def test_match_scan_to_map_recovers_a_known_pose():
     assert abs(y - true_y) < 0.5
     yaw_err_deg = np.degrees(abs(((yaw - true_yaw + np.pi) % (2 * np.pi)) - np.pi))
     assert yaw_err_deg < 10.0
+
+
+def test_topk_coarse_gate_returns_only_the_winner_without_changing_it():
+    """A gate small enough to always close must drop the runner-up candidate but leave the
+    top-1 untouched; a gate that can never close must reproduce the ungated top-K."""
+    rng = np.random.default_rng(0)
+    true_x, true_y, true_yaw = 12.0, 7.0, np.radians(35.0)
+    feature = _cluster(0.0, 0.0, 0.5, rng=rng)
+
+    c, s = np.cos(true_yaw), np.sin(true_yaw)
+    R = np.array([[c, -s], [s, c]])
+    world = feature[:, :2] @ R.T + np.array([true_x, true_y])
+    primary = np.concatenate([world, feature[:, 2:3]], axis=1)
+    decoy = np.concatenate([world + np.array([18.0, 6.0]), feature[:, 2:3]], axis=1)
+    map_points = np.concatenate([primary, decoy], axis=0)
+
+    common = dict(length=60.0, width=60.0, slice_bands=[(0.0, 1.0)], resolution=0.25,
+                  yaw_step_deg=5.0, query_half_extent_m=5.0, fine_yaw_step_deg=0.0, top_k=2)
+
+    ungated = match_scan_to_map_topk(feature, map_points, **common)
+    assert len(ungated) == 2  # the decoy is a genuine distinct runner-up bay
+
+    gated = match_scan_to_map_topk(feature, map_points, coarse_gate_margin=0.0, **common)
+    assert len(gated) == 1
+    np.testing.assert_allclose(gated[0][:3], ungated[0][:3])
+
+    never_gated = match_scan_to_map_topk(feature, map_points, coarse_gate_margin=2.0, **common)
+    assert len(never_gated) == 2
+    np.testing.assert_allclose(never_gated[0][:3], ungated[0][:3])

@@ -154,7 +154,7 @@ def match_scan_to_map(scan_local: np.ndarray, map_points: np.ndarray,
                        resolution: float = 0.25, yaw_step_deg: float = 3.0,
                        query_half_extent_m: float = 75.0,
                        fine_yaw_step_deg: float = None, fine_yaw_win_deg: float = 4.5,
-                       yaw_candidates_deg: np.ndarray = None):
+                       yaw_candidates_deg: np.ndarray = None, map_origin=(0.0, 0.0)):
     """Exhaustive SE(2) correlative match. Returns (best_x, best_y, best_yaw, best_score,
     per_slice_scores_at_best); per_slice_scores lets a caller print the "ceiling saves you"
     breakdown.
@@ -174,7 +174,11 @@ def match_scan_to_map(scan_local: np.ndarray, map_points: np.ndarray,
     `yaw_step_deg` grid, so this is opt-in and no existing caller changes behaviour. The fine
     pass, if enabled, still runs unchanged around whichever coarse yaw wins."""
     weights = slice_weights or [1.0] * len(slice_bands)
-    map_grids = [rasterize_slice(map_points, 0.0, 0.0, length, width, resolution, z_lo, z_hi).grid
+    # `map_origin` is where the map grid's (0, 0) cell sits in the point cloud's own frame. A
+    # caller that keeps the full precision map can pass its min corner here instead of
+    # subtracting it from every point first, which avoids a lossy in-place shift.
+    ox, oy = np.float64(map_origin[0]), np.float64(map_origin[1])
+    map_grids = [rasterize_slice(map_points, ox, oy, length, width, resolution, z_lo, z_hi).grid
                  for z_lo, z_hi in slice_bands]
     nx, ny = map_grids[0].shape
     ref_px = int(round(query_half_extent_m / resolution))
@@ -244,7 +248,8 @@ def match_scan_to_map_topk(scan_local: np.ndarray, map_points: np.ndarray,
                            query_half_extent_m: float = 75.0,
                            fine_yaw_step_deg: float = 0.5, fine_yaw_win_deg: float = 4.5,
                            top_k: int = 3, per_yaw: int = 4, suppress_px: int = 8,
-                           cluster_px: int = 8, yaw_candidates_deg: np.ndarray = None):
+                           cluster_px: int = 8, yaw_candidates_deg: np.ndarray = None,
+                           coarse_gate_margin: float = None, map_origin=(0.0, 0.0)):
     """Exhaustive SE(2) match returning the top-K *distinct* bays instead of only the argmax.
 
     Mirrors `match_scan_to_map`'s coarse pass, but keeps a per-yaw peak list (local
@@ -253,9 +258,18 @@ def match_scan_to_map_topk(scan_local: np.ndarray, map_points: np.ndarray,
     Returns a list of (x, y, yaw, score) sorted by score, best first.
 
     The single-answer `match_scan_to_map` is unchanged; this is the top-K machinery behind
-    multi-hypothesis hedging / camera tie-breaking."""
+    multi-hypothesis hedging / camera tie-breaking.
+
+    `coarse_gate_margin` short-circuits that fine refinement when the coarse (pre-fine) top-1
+    peaks are already far apart: if `(s0 - s1) / s0 >= coarse_gate_margin`, only the coarse
+    winner is fine-refined and returned (a single candidate). Callers that only refine/score
+    the runner-up when it might matter get to skip that work in the common confident case.
+    None keeps the full top_k refinement, so existing callers and baselines are unaffected."""
     weights = slice_weights or [1.0] * len(slice_bands)
-    map_grids = [rasterize_slice(map_points, 0.0, 0.0, length, width, resolution, z_lo, z_hi).grid
+    # see match_scan_to_map: the grid origin is passed in, not baked into the points, so the
+    # caller can keep the map at full precision instead of subtracting a lossy shift.
+    ox, oy = np.float64(map_origin[0]), np.float64(map_origin[1])
+    map_grids = [rasterize_slice(map_points, ox, oy, length, width, resolution, z_lo, z_hi).grid
                  for z_lo, z_hi in slice_bands]
     nx, ny = map_grids[0].shape
     ref_px = int(round(query_half_extent_m / resolution))
@@ -309,12 +323,24 @@ def match_scan_to_map_topk(scan_local: np.ndarray, map_points: np.ndarray,
         if not any((m[1] - i) ** 2 + (m[2] - j) ** 2 <= cluster_px ** 2 for m in merged):
             merged.append([sc, i, j, yaw])
 
+    # Coarse top-1/top-2 margin, measured before any fine-yaw refinement. When it clears
+    # `coarse_gate_margin` the coarse winner is already a confident answer, so fine-refining the
+    # runner-up (and anything the caller then does with it) is wasted work; stop at top-1.
+    coarse_margin = None
+    if len(merged) >= 2 and merged[0][0] > 0.0:
+        coarse_margin = (merged[0][0] - merged[1][0]) / merged[0][0]
+    if coarse_gate_margin is not None and (coarse_margin is None
+                                           or coarse_margin >= coarse_gate_margin):
+        n_refine = 1
+    else:
+        n_refine = top_k
+
     # fine-yaw refinement around each surviving peak's yaw. The translation search is kept
     # LOCAL (a window around the peak's coarse cell): a translation-free fine pass would let
     # every peak converge onto the single global winner, collapsing distinct bays.
     window_px = 12  # ~3 m at 0.25 m resolution; captures sub-degree yaw shift, never a bay jump
     candidates = []
-    for sc, i, j, yaw in merged[:top_k]:
+    for sc, i, j, yaw in merged[:n_refine]:
         best = (i * resolution, j * resolution, float(yaw), sc)
         if fine_yaw_step_deg and fine_yaw_step_deg > 0.0:
             c_deg = np.degrees(yaw)

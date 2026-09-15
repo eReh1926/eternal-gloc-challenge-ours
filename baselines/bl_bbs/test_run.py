@@ -48,7 +48,7 @@ def test_run_scenario_recovers_known_pose_with_icp_refinement(tmp_path):
     o3d.io.write_point_cloud(str(scenario_dir / "lidar.pcd"), pcd)
 
     bands, weights = build_slice_bands(z_min=0.0, z_max=12.0)
-    x, y, yaw, score, fitness, per_slice = run_scenario(
+    x, y, yaw, score, fitness, per_slice, pruned = run_scenario(
         str(scenario_dir), map_points, length=40.0, width=40.0,
         slice_bands=bands, slice_weights=weights, query_half_extent_m=15.0,
     )

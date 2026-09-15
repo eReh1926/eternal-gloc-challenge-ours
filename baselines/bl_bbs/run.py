@@ -16,8 +16,9 @@ import open3d as o3d
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from common.bev import build_slice_bands, match_scan_to_map
-from common.icp import refine_pose, crop_map_near
+from common.icp import refine_pose, crop_map_local
 from common.orientation import dominant_normal, yaw_candidates_deg
+from common.pcd_io import read_points
 from common.submission_writer import SubmissionWriter, write_submission_meta, pose_matrix_from_xy_yaw
 
 RESOLUTION_M = 0.25
@@ -73,9 +74,10 @@ def _pruned_yaws(scan: np.ndarray, map_orientation):
 
 def run_scenario(scenario_dir: str, map_points: np.ndarray, length: float, width: float,
                   slice_bands, slice_weights, query_half_extent_m: float,
-                  map_orientation=None):
+                  map_orientation=None, icp_crop_radius_m: float = None, map_origin=(0.0, 0.0)):
     lidar_path = os.path.join(scenario_dir, "lidar.pcd")
     scan = np.asarray(o3d.io.read_point_cloud(lidar_path).points)
+    crop_radius = ICP_CROP_RADIUS_M if icp_crop_radius_m is None else icp_crop_radius_m
 
     yaw_candidates = _pruned_yaws(scan, map_orientation)
 
@@ -83,10 +85,11 @@ def run_scenario(scenario_dir: str, map_points: np.ndarray, length: float, width
         scan, map_points, length, width, slice_bands, slice_weights,
         resolution=RESOLUTION_M, yaw_step_deg=YAW_STEP_DEG, query_half_extent_m=query_half_extent_m,
         fine_yaw_step_deg=FINE_YAW_STEP_DEG, fine_yaw_win_deg=FINE_YAW_WIN_DEG,
-        yaw_candidates_deg=yaw_candidates,
+        yaw_candidates_deg=yaw_candidates, map_origin=map_origin,
     )
 
-    local_map = crop_map_near(map_points, x, y, ICP_CROP_RADIUS_M)
+    # x, y are map-grid-local; crop_map_local takes the world-frame crop and returns it local
+    local_map = crop_map_local(map_points, x, y, crop_radius, map_origin)
     if local_map.shape[0] > 100:
         x, y, yaw, fitness = refine_pose(scan, local_map, x, y, yaw, init_z=SENSOR_HEIGHT_M)
     else:
@@ -110,12 +113,16 @@ _CTX = {}
 
 
 def _init_worker(map_path, x_min, y_min, length, width, slice_bands, slice_weights,
-                  query_half_extent_m, scenarios, map_orientation):
-    map_points = np.asarray(o3d.io.read_point_cloud(map_path).points)
-    _CTX.update(scenarios=scenarios, map_points=map_points - np.array([x_min, y_min, 0.0]),
+                  query_half_extent_m, scenarios, map_orientation, icp_crop_radius_m):
+    # float32 xyz-only read: the map's baked-in normals and Open3D's float64 upcast both cost
+    # memory the search never touches (see common/pcd_io). The map is kept UNSHIFTED and its
+    # min corner passed as map_origin, so no coordinate is rewritten (bit-exact vs float64).
+    map_points = read_points(map_path)
+    _CTX.update(scenarios=scenarios, map_points=map_points,
+                map_origin=(x_min, y_min),
                 length=length, width=width, slice_bands=slice_bands,
                 slice_weights=slice_weights, query_half_extent_m=query_half_extent_m,
-                map_orientation=map_orientation)
+                map_orientation=map_orientation, icp_crop_radius_m=icp_crop_radius_m)
 
 
 def _run_one(scenario_id: str):
@@ -123,7 +130,8 @@ def _run_one(scenario_id: str):
     result = run_scenario(
         os.path.join(_CTX["scenarios"], scenario_id), _CTX["map_points"],
         _CTX["length"], _CTX["width"], _CTX["slice_bands"], _CTX["slice_weights"],
-        _CTX["query_half_extent_m"], _CTX["map_orientation"])
+        _CTX["query_half_extent_m"], _CTX["map_orientation"], _CTX["icp_crop_radius_m"],
+        _CTX["map_origin"])
     return (scenario_id, *result, time.time() - t0)
 
 
@@ -137,16 +145,20 @@ def main():
     parser.add_argument("--no-orient-prune", action="store_true",
                          help="disable orientation-pruned yaw search and run the full "
                               "120-hypothesis coarse sweep (the pre-pruning behaviour)")
+    parser.add_argument("--icp-crop-radius", type=float, default=ICP_CROP_RADIUS_M,
+                         help="map points within this radius feed point-to-plane ICP; cost grows "
+                              "~r^2 (5 m is the original baseline, 10 m the accuracy knee)")
     args = parser.parse_args()
 
-    map_pcd = o3d.io.read_point_cloud(args.map)
-    map_points = np.asarray(map_pcd.points)
-    x_min, x_max = map_points[:, 0].min(), map_points[:, 0].max()
-    y_min, y_max = map_points[:, 1].min(), map_points[:, 1].max()
-    z_min, z_max = map_points[:, 2].min(), map_points[:, 2].max()
+    map_points = read_points(args.map)
+    # all downstream scalars stay float64/Python floats so the band edges and shift are the
+    # same numbers the float64 path produced, independent of the map array's storage dtype
+    x_min, x_max = float(map_points[:, 0].min()), float(map_points[:, 0].max())
+    y_min, y_max = float(map_points[:, 1].min()), float(map_points[:, 1].max())
+    z_min, z_max = float(map_points[:, 2].min()), float(map_points[:, 2].max())
     length, width = x_max - x_min, y_max - y_min
-    # match_scan_to_map assumes map origin (0, 0); shift points so the map's min corner sits there
-    map_points = map_points - np.array([x_min, y_min, 0.0])
+    # The map stays unshifted at full float32 precision; (x_min, y_min) is passed to the search
+    # as the grid origin instead. Rewriting every coordinate would round it, which perturbs ICP.
 
     slice_bands, slice_weights = build_slice_bands(z_min, z_max)
     # cap the 70 m lidar range so small maps still leave room for the correlation search (see match_scan_to_map)
@@ -168,6 +180,9 @@ def main():
                   f"with orthogonal family {map_orientation.orthogonal_contrast:.1f}x "
                   f"does not clear the gate (mod-90 needs a Manhattan map)")
             map_orientation = None
+    # The parent only needed the map for its bounds and the one-off orientation estimate; every
+    # worker re-reads it from --map. Holding a float32 copy here is ~105 MB of dead weight.
+    del map_points
 
     writer = SubmissionWriter(args.out)
     scenario_ids = sorted(d for d in os.listdir(args.scenarios)
@@ -176,7 +191,7 @@ def main():
     workers = args.workers if args.workers > 0 else (os.cpu_count() or 1)
     workers = max(1, min(workers, len(scenario_ids)))
     init_args = (args.map, x_min, y_min, length, width, slice_bands, slice_weights,
-                 query_half_extent_m, args.scenarios, map_orientation)
+                 query_half_extent_m, args.scenarios, map_orientation, args.icp_crop_radius)
 
     t_start = time.time()
     if workers == 1:
@@ -204,7 +219,7 @@ def main():
         args.out + ".meta.json", method_name="bl_bbs", runtime_sec_total=time.time() - t_start,
         params={"resolution_m": RESOLUTION_M, "yaw_step_deg": YAW_STEP_DEG,
                 "fine_yaw_step_deg": FINE_YAW_STEP_DEG, "fine_yaw_win_deg": FINE_YAW_WIN_DEG,
-                "icp_crop_radius_m": ICP_CROP_RADIUS_M, "slice_weights": slice_weights,
+                "icp_crop_radius_m": args.icp_crop_radius, "slice_weights": slice_weights,
                 "orient_prune": map_orientation is not None,
                 "orient_pruned_scenarios": n_pruned,
                 "orient_map_subsample_cap": ORIENT_MAP_SUBSAMPLE_CAP,

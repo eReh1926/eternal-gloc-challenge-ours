@@ -48,3 +48,21 @@ def refine_pose(scan_local: np.ndarray, map_points: np.ndarray, init_x: float, i
 def crop_map_near(map_points: np.ndarray, x: float, y: float, radius: float) -> np.ndarray:
     dist2 = (map_points[:, 0] - x) ** 2 + (map_points[:, 1] - y) ** 2
     return map_points[dist2 <= radius ** 2]
+
+
+def crop_map_local(map_points: np.ndarray, x: float, y: float, radius: float,
+                    origin=(0.0, 0.0)) -> np.ndarray:
+    """Crop the map around world `(x + origin, y + origin)`, in the grid-local frame.
+
+    The map is stored unshifted at full precision; the search's `x, y` are grid-local, while the
+    crop has to be taken in the cloud's own (world) frame. The origin is subtracted *after* the
+    crop, so the coordinate rewrite touches only the few thousand points ICP sees, not the whole
+    map, and the result is the exact float64 crop the shifted-map version produced.
+    """
+    local = crop_map_near(map_points, x + origin[0], y + origin[1], radius)
+    if local.shape[0] == 0:
+        return local
+    local = local.astype(np.float64)
+    local[:, 0] -= origin[0]
+    local[:, 1] -= origin[1]
+    return local

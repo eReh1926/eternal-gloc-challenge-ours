@@ -463,6 +463,166 @@ the estimator's only job is to make sure the 4 yaws that get tested include the 
 
 ---
 
+## Change 6 (uncommitted): Coarse-margin gate — the camera runner goes from 1.47× to parity
+
+**Files changed:**
+- `baselines/common/bev.py` — one opt-in kwarg on `match_scan_to_map_topk` (`coarse_gate_margin`).
+- `baselines/bl_bbs/run_camera.py` — passes `TIE_MARGIN`; new `COARSE_GATE_MARGIN` constant.
+- `baselines/bl_bbs/run.py` / `run_camera.py` — `--icp-crop-radius` (default 10 m) so the
+  crop-5 m "pure" baseline is reproducible rather than a source edit.
+- `baselines/common/test_bev.py` — a gate test (always-closed drops the runner-up but keeps the
+  winner; never-closed reproduces the ungated top-K).
+- `baselines/bl_bbs/test_run.py` — unpacks the 7-tuple `run_scenario` has returned since Change 5
+  (a stale test signature, not a behaviour change).
+
+### The problem
+
+The camera tie-breaker (`run_camera.py`) uses `match_scan_to_map_topk` because it needs *two*
+distinct candidate bays to compare: it fine-yaw-refines the top-2 merged coarse peaks, ICP-refines
+both, and only then reads the top-2 margin to decide whether to consult the camera or hedge. On
+dev that gate **never fires** (fine-margin minimum 3.44% vs `TIE_MARGIN = 2%`), so the runner-up's
+fine refinement and its ICP are pure overhead — roughly 1.5× the pure `bl_bbs` pipeline for an
+output that is byte-identical to it.
+
+### The measurement that makes the fix safe
+
+Before touching code we measured the **coarse** (pre-fine-yaw) top-1/top-2 margin for all 40 dev
+scenarios (`match_scan_to_map_topk`'s merged peak list):
+
+| | min | median | scenarios below 2% |
+|---|---|---|---|
+| coarse margin | **4.23%** (`000011`) | 16.19% | **0 / 40** |
+| fine margin | 3.44% (`000034`) | 16.38% | 0 / 40 |
+
+So a coarse gate at the same 2% threshold is inert on dev exactly as the fine gate is. (For
+completeness: the coarse top-1 *grid cell* was not always the final fine top-1 cell — 34/40 — but
+the final ICP-refined pose was identical in all 40, which the byte-diff then confirmed directly.)
+
+### The method
+
+Add `coarse_gate_margin` to `match_scan_to_map_topk`. After the per-yaw peaks are merged but
+*before* any fine-yaw work, compute `(s0 − s1) / s0` on the coarse scores. If it clears the gate,
+set `n_refine = 1` and fine-refine only the coarse winner; otherwise refine `top_k` as before.
+The function then returns a single candidate, `run_camera.py` sees `len(topk) == 1`, and its
+existing "LiDAR confident → single answer" branch skips both the runner-up ICP and all camera
+work. The gate is **layered**, not a replacement: when the coarse margin is below 2% the full
+top-2 path runs and the original fine-margin gate still decides camera-vs-hedge, so the
+camera tie-breaker is unchanged whenever it could actually matter.
+
+### Measured effect
+
+End-to-end, all 40 dev scenarios, orientation pruning on, `--workers 1`:
+
+| | headline | SR@fine | wall | CPU | s/scenario (CPU) |
+|---|---|---|---|---|---|
+| camera runner, before | 99.81 | 1.000 | 135.5 s | 133.5 s | 3.337 |
+| camera runner, gated | **99.81** | **1.000** | **96.0 s** | **94.2 s** | **2.354** |
+| pure `bl_bbs` @10 m (same crop) | 99.81 | 1.000 | 93.0 s | 90.9 s | 2.272 |
+
+**1.42× faster than before, and now +3.2% CPU over the pure LiDAR pipeline at the same crop** —
+the camera is essentially free. The output is **byte-for-byte identical** to the pre-change
+submission at both 1 and 8 workers, and the coarse gate closed on **all 40** scenarios
+(`n_refine = 1`); the second-peak path is exercised only by unit tests and the smoke fixture.
+
+`--workers 8`, where the crop-5 m "pure" baseline is the *original* ICP setting (10 m is our
+Change-3 accuracy fix, so a 10 m comparison is not a baseline):
+
+| config (8 workers) | crop | headline | SR@fine | wall | s/scenario | peak RSS |
+|---|---|---|---|---|---|---|
+| pure `bl_bbs` | 5 m | 99.51 | 1.000 | 37.1 s | 0.93 | 1119 MB |
+| camera gated | 5 m | **99.51** | **1.000** | 38.4 s | 0.96 | 1134 MB |
+| pure `bl_bbs` | 10 m | 99.81 | 1.000 | 39.9 s | 1.00 | 1120 MB |
+| camera gated | 10 m | **99.81** | **1.000** | 42.3 s | 1.06 | 1134 MB |
+
+At the same crop the camera adds **zero score** and **+3-6% wall** (memory-bandwidth contention
+dominates at 8 workers) — it is inert on dev, exactly as intended. The +0.30 score is entirely the
+10 m crop (all 40 poses shift between crops), not the camera. `pure@5 == camera@5` byte-for-byte.
+
+### Honest caveats
+
+- **Dev is one site.** The 4.23% minimum is the margin that matters, and it sits only 2.1× above
+  the gate; a hidden-set scan with genuinely aliased coarse peaks could fall below 2%, at which
+  point the full top-2 path (and the camera) engages as designed. That is the intended behaviour,
+  not a regression.
+- **The remaining overhead is the top-K machinery itself**, not ICP or the camera: the coarse
+  pass still extracts `per_yaw=4` peaks per yaw (`run.py` needs only the argmax), which is the
+  residual ~3%. Replacing the confident path with the single-answer `match_scan_to_map` outright
+  would remove it, but only at the cost of not knowing the coarse margin that justifies doing so.
+
+---
+
+## Change 7 (uncommitted): float32 xyz-only map — RSS halved, byte-identical
+
+**Files changed:**
+- **NEW** `baselines/common/pcd_io.py` — parse the PCD header and read only the xyz columns at
+  their on-disk float32 precision.
+- `baselines/common/icp.py` — NEW `crop_map_local(map_points, x, y, radius, origin)`, which takes
+  the world-frame crop and subtracts the grid origin afterwards.
+- `baselines/common/bev.py` — `map_origin=(0, 0)` kwarg on both `match_scan_to_map` and
+  `match_scan_to_map_topk`, baked into the grid rasterization instead of the points.
+- `baselines/bl_bbs/run.py`, `run_camera.py` — read the map via `read_points`, keep it unshifted,
+  pass `map_origin`, crop via `crop_map_local`, and drop the parent's map after the one-off
+  orientation estimate.
+- **NEW** `baselines/common/test_pcd_io.py` (3 tests), `test_icp.py` (2 tests).
+
+### The problem
+
+Every worker held the prior map as float64 with all six channels loaded. `o3d.io.read_point_cloud`
+reads the baked-in `normal_x/y/z` too, and exposes `.points` as float64, so one worker sat on
+~422 MB of points+normals for data the pipeline never touches — ICP estimates its own normals on
+the 10 m crop. With 8 workers that is ~3.4 GB of avoidable RSS on a 7 GB box.
+
+### The method
+
+Both PCDs are `SIZE 4 TYPE F` on disk, i.e. float32, so Open3D's float64 was a *lossless upcast*
+and reading the file directly as float32 changes no value. Two details make it bit-exact:
+
+1. **Read only what is used.** `read_points` parses the header and `np.fromfile`s a structured
+   dtype for the declared fields, then selects xyz. The normals never enter memory: 422 → 105 MB.
+2. **Never rewrite the map coordinates.** The old code did `map_points = points - (x_min, y_min)`,
+   which forces the search's grid origin to 0. Doing that subtraction in float32 would round every
+   coordinate and perturb both the rasterized cells and ICP, so instead the map stays unshifted and
+   `(x_min, y_min)` is passed to the search as `map_origin`, baked into the binning as an exact
+   float64 subtraction. The same origin is passed to `crop_map_local`, which subtracts it *after*
+   cropping, so the rewrite touches only the few thousand points ICP sees and reproduces the exact
+   float64 crop the old shifted-map path produced.
+
+The lidar scan is deliberately left float64: it is 57 k points (~1.4 MB), and loading it as float32
+would change the `rotate_points_2d` rounding that feeds the query grid.
+
+### Measured effect
+
+Byte-for-byte identical submissions at both worker counts, score 99.81 / SR 1.000 unchanged.
+
+| config | workers | wall | CPU | peak RSS | score |
+|---|---|---|---|---|---|
+| pure `bl_bbs`, before | 1 | 93.0 s | 90.9 s | 1739 MB | 99.81 |
+| pure `bl_bbs`, float32 | 1 | **77.1 s** | **77.0 s** | **638 MB** | 99.81 |
+| camera gated, before | 1 | 96.0 s | 94.2 s | 1607 MB | 99.81 |
+| camera gated, float32 | 1 | **80.2 s** | **80.0 s** | **652 MB** | 99.81 |
+| pure `bl_bbs`, float32 | 8 | **29.1 s** | **182.9 s** | **615 MB** | 99.81 |
+| camera gated, float32 | 8 | **31.2 s** | **194.4 s** | **630 MB** | 99.81 |
+
+**Peak RSS −63% at 1 worker (−59% for the camera runner), and ~20-26% faster** because less of the
+hot working set is memory-bound. Per worker the map footprint drops from ~422 MB (float64 points +
+shifted copy) to **105 MB** (one float32 array, shared by the search, the crop and the camera), so
+the true 8-worker total falls from ~3.4 GB to ~0.85 GB — the number that matters for scaling to a
+larger map or more workers.
+
+### Honest caveats
+
+- **`peak_rss_mb` is `RUSAGE_SELF`**, so at `--workers 8` the reported 615/630 MB is the *parent*
+  process; the workers are counted separately by the OS and are not in that figure. The per-worker
+  number above is the honest one for the multi-worker case.
+- **Nothing downstream is float32.** The correlation, FFT and ICP all still run in float64/128 —
+  only the stored map is single precision, which is the input's own precision. Converting the FFT
+  path to single precision (e.g. `scipy.fft` complex64) would cut the transient scratch further but
+  risks changing an argmax, so it was left alone.
+- **Dev is one site**, but this change is a representation change, not a tuned one: the values are
+  the file's own, and parity is checked by exact byte equality rather than a threshold.
+
+---
+
 ## How results are measured (the repo's own scoring)
 
 The "raw scoring the repo uses" is `eval/score.py` (formulas in `eval/metrics.py`), not any
