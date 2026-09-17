@@ -28,6 +28,13 @@ YAW_STEP_DEG = 3.0
 # to move) and keep whichever of the two passes scores higher. 0.0 disables the fine pass.
 FINE_YAW_STEP_DEG = 0.5
 FINE_YAW_WIN_DEG = 4.5
+# The winning placement is a lattice point, so it can be up to half a 0.25 m cell from the true
+# pose. Re-score the top two distinct peaks of the winning yaw at 0.1 m within +-0.2 m and keep
+# the sharper one before ICP. This is a translation-only counterpart to the fine-yaw pass; the
+# extra cost is a few rasterizations and dot products, no second FFT. None disables it.
+REFINE_STEP_M = 0.1
+REFINE_RADIUS_M = 0.2
+REFINE_TOP_K = 2
 # 5 m was too small a context window for ICP to constrain the fit. Point-to-plane ICP is only
 # pinned where surface normals span several orientations, and a 5 m disc around a warehouse
 # pose is mostly one flat floor, so the solution slides (scenario 000036 lands 0.175 m / 2.4 deg
@@ -73,7 +80,7 @@ def _pruned_yaws(scan: np.ndarray, map_orientation):
 
 def run_scenario(scenario_dir: str, map_points: np.ndarray, length: float, width: float,
                   slice_bands, slice_weights, query_half_extent_m: float,
-                  map_orientation=None):
+                  map_orientation=None, refine_step_m: float = REFINE_STEP_M):
     lidar_path = os.path.join(scenario_dir, "lidar.pcd")
     scan = np.asarray(o3d.io.read_point_cloud(lidar_path).points)
 
@@ -84,6 +91,7 @@ def run_scenario(scenario_dir: str, map_points: np.ndarray, length: float, width
         resolution=RESOLUTION_M, yaw_step_deg=YAW_STEP_DEG, query_half_extent_m=query_half_extent_m,
         fine_yaw_step_deg=FINE_YAW_STEP_DEG, fine_yaw_win_deg=FINE_YAW_WIN_DEG,
         yaw_candidates_deg=yaw_candidates,
+        refine_step_m=refine_step_m, refine_radius_m=REFINE_RADIUS_M, refine_top_k=REFINE_TOP_K,
     )
 
     local_map = crop_map_near(map_points, x, y, ICP_CROP_RADIUS_M)
@@ -110,12 +118,12 @@ _CTX = {}
 
 
 def _init_worker(map_path, x_min, y_min, length, width, slice_bands, slice_weights,
-                  query_half_extent_m, scenarios, map_orientation):
+                  query_half_extent_m, scenarios, map_orientation, refine_step_m):
     map_points = np.asarray(o3d.io.read_point_cloud(map_path).points)
     _CTX.update(scenarios=scenarios, map_points=map_points - np.array([x_min, y_min, 0.0]),
                 length=length, width=width, slice_bands=slice_bands,
                 slice_weights=slice_weights, query_half_extent_m=query_half_extent_m,
-                map_orientation=map_orientation)
+                map_orientation=map_orientation, refine_step_m=refine_step_m)
 
 
 def _run_one(scenario_id: str):
@@ -123,7 +131,8 @@ def _run_one(scenario_id: str):
     result = run_scenario(
         os.path.join(_CTX["scenarios"], scenario_id), _CTX["map_points"],
         _CTX["length"], _CTX["width"], _CTX["slice_bands"], _CTX["slice_weights"],
-        _CTX["query_half_extent_m"], _CTX["map_orientation"])
+        _CTX["query_half_extent_m"], _CTX["map_orientation"],
+        refine_step_m=_CTX["refine_step_m"])
     return (scenario_id, *result, time.time() - t0)
 
 
@@ -137,7 +146,11 @@ def main():
     parser.add_argument("--no-orient-prune", action="store_true",
                          help="disable orientation-pruned yaw search and run the full "
                               "120-hypothesis coarse sweep (the pre-pruning behaviour)")
+    parser.add_argument("--no-refine", action="store_true",
+                         help="disable the sub-cell (0.1 m) translation refinement of the top-2 "
+                              "BEV peaks (the pre-refinement behaviour: 0.25 m lattice answer)")
     args = parser.parse_args()
+    refine_step_m = None if args.no_refine else REFINE_STEP_M
 
     map_pcd = o3d.io.read_point_cloud(args.map)
     map_points = np.asarray(map_pcd.points)
@@ -176,7 +189,7 @@ def main():
     workers = args.workers if args.workers > 0 else (os.cpu_count() or 1)
     workers = max(1, min(workers, len(scenario_ids)))
     init_args = (args.map, x_min, y_min, length, width, slice_bands, slice_weights,
-                 query_half_extent_m, args.scenarios, map_orientation)
+                 query_half_extent_m, args.scenarios, map_orientation, refine_step_m)
 
     t_start = time.time()
     if workers == 1:
@@ -204,6 +217,8 @@ def main():
         args.out + ".meta.json", method_name="bl_bbs", runtime_sec_total=time.time() - t_start,
         params={"resolution_m": RESOLUTION_M, "yaw_step_deg": YAW_STEP_DEG,
                 "fine_yaw_step_deg": FINE_YAW_STEP_DEG, "fine_yaw_win_deg": FINE_YAW_WIN_DEG,
+                "refine_step_m": refine_step_m, "refine_radius_m": REFINE_RADIUS_M,
+                "refine_top_k": REFINE_TOP_K,
                 "icp_crop_radius_m": ICP_CROP_RADIUS_M, "slice_weights": slice_weights,
                 "orient_prune": map_orientation is not None,
                 "orient_pruned_scenarios": n_pruned,
