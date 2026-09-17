@@ -86,8 +86,14 @@ def run_scenario(scenario_dir: str, map_points: np.ndarray, length: float, width
 
     yaw_candidates = _pruned_yaws(scan, map_orientation)
 
+    # The slice bands are built from the MAP's z-extent (map frame), but lidar returns are in the
+    # sensor's own frame (sensor at z=0, floor at ~-1 m). Feed the BEV match a map-frame copy so
+    # each return lands in its true height band; ICP below keeps the raw scan and its
+    # SENSOR_HEIGHT_M init, and the yaw estimate above is z-invariant.
+    scan_map_frame = scan + np.array([0.0, 0.0, SENSOR_HEIGHT_M], dtype=np.float32)
+
     x, y, yaw, score, per_slice = match_scan_to_map(
-        scan, map_points, length, width, slice_bands, slice_weights,
+        scan_map_frame, map_points, length, width, slice_bands, slice_weights,
         resolution=RESOLUTION_M, yaw_step_deg=YAW_STEP_DEG, query_half_extent_m=query_half_extent_m,
         fine_yaw_step_deg=FINE_YAW_STEP_DEG, fine_yaw_win_deg=FINE_YAW_WIN_DEG,
         yaw_candidates_deg=yaw_candidates,
