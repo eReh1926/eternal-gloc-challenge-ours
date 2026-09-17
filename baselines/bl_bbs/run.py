@@ -82,7 +82,7 @@ def run_scenario(scenario_dir: str, map_points: np.ndarray, length: float, width
                   slice_bands, slice_weights, query_half_extent_m: float,
                   map_orientation=None, refine_step_m: float = REFINE_STEP_M):
     lidar_path = os.path.join(scenario_dir, "lidar.pcd")
-    scan = np.asarray(o3d.io.read_point_cloud(lidar_path).points)
+    scan = np.asarray(o3d.io.read_point_cloud(lidar_path).points).astype(np.float32)
 
     yaw_candidates = _pruned_yaws(scan, map_orientation)
 
@@ -119,8 +119,9 @@ _CTX = {}
 
 def _init_worker(map_path, x_min, y_min, length, width, slice_bands, slice_weights,
                   query_half_extent_m, scenarios, map_orientation, refine_step_m):
-    map_points = np.asarray(o3d.io.read_point_cloud(map_path).points)
-    _CTX.update(scenarios=scenarios, map_points=map_points - np.array([x_min, y_min, 0.0]),
+    map_points = np.asarray(o3d.io.read_point_cloud(map_path).points).astype(np.float32)
+    _CTX.update(scenarios=scenarios,
+                map_points=map_points - np.array([x_min, y_min, 0.0], dtype=np.float32),
                 length=length, width=width, slice_bands=slice_bands,
                 slice_weights=slice_weights, query_half_extent_m=query_half_extent_m,
                 map_orientation=map_orientation, refine_step_m=refine_step_m)
@@ -153,13 +154,13 @@ def main():
     refine_step_m = None if args.no_refine else REFINE_STEP_M
 
     map_pcd = o3d.io.read_point_cloud(args.map)
-    map_points = np.asarray(map_pcd.points)
-    x_min, x_max = map_points[:, 0].min(), map_points[:, 0].max()
-    y_min, y_max = map_points[:, 1].min(), map_points[:, 1].max()
-    z_min, z_max = map_points[:, 2].min(), map_points[:, 2].max()
+    map_points = np.asarray(map_pcd.points).astype(np.float32)
+    x_min, x_max = float(map_points[:, 0].min()), float(map_points[:, 0].max())
+    y_min, y_max = float(map_points[:, 1].min()), float(map_points[:, 1].max())
+    z_min, z_max = float(map_points[:, 2].min()), float(map_points[:, 2].max())
     length, width = x_max - x_min, y_max - y_min
     # match_scan_to_map assumes map origin (0, 0); shift points so the map's min corner sits there
-    map_points = map_points - np.array([x_min, y_min, 0.0])
+    map_points = map_points - np.array([x_min, y_min, 0.0], dtype=np.float32)
 
     slice_bands, slice_weights = build_slice_bands(z_min, z_max)
     # cap the 70 m lidar range so small maps still leave room for the correlation search (see match_scan_to_map)
