@@ -43,10 +43,11 @@ REFINE_TOP_K = 2
 # structure in the map, so re-ranking the top distinct BEV peaks by how tightly the scan's
 # ceiling points land on the map's separates them. The re-rank is expensive (a second top-K
 # pass + KD-tree queries), so it only runs when the incumbent's own ceiling alignment is weak:
-# at the true pose that alignment is high (~0.95+), at an aliased bay it is lower (the 7
-# residual failures sit at 0.69-0.89). The gate keeps the unambiguous scenarios on the fast
-# path. Recalibrated 0.98 -> 0.93 on the 300-scenario split (0.98 fired on correct poses).
-CEILING_INCUMBENT_GATE = 0.93
+# at the true pose that alignment is high, at an aliased bay it is lower (the 7 residual
+# failures sit at 0.69-0.89, true poses above 0.95). Recalibrated 0.98 -> 0.93 -> 0.90 on the
+# 300-scenario split: 0.93 fired on a *correct* pose whose alias aligned better (000046,
+# incumbent 0.903), so the gate now sits above the genuine failures' max (0.893) and below it.
+CEILING_INCUMBENT_GATE = 0.90
 # 5 m was too small a context window for ICP to constrain the fit. Point-to-plane ICP is only
 # pinned where surface normals span several orientations, and a 5 m disc around a warehouse
 # pose is mostly one flat floor, so the solution slides (scenario 000036 lands 0.175 m / 2.4 deg
