@@ -31,3 +31,6 @@ htmlcov/
 
 # Fetched by tools/fetch_map.sh, not tracked: 202 MB, over the blob limit
 map/
+
+# Fetched by tools/fetch_depth_model.sh, not tracked (binary, must be present offline)
+models/

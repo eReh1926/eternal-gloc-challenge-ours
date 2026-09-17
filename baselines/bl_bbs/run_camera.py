@@ -3,10 +3,16 @@
 
 Runs the same exhaustive correlative search as bl_bbs, but instead of submitting only the
 argmax it extracts the top-K distinct bays, ICP-refines each, and only when the top-2 are
-near-tied (margin < TIE_MARGIN) does it consult the camera (structural edge agreement) or
-hedge. On the dev set the margin never falls below ~3.4%, so the output is identical to bl_bbs
-there; the camera/hedge path is armed for genuinely ambiguous hidden-set scenarios and cannot
-fire on a confident LiDAR answer.
+near-tied (margin < TIE_MARGIN) does it consult the camera or hedge. On the dev set the
+margin never falls below ~3.4%, so the output is identical to bl_bbs there; the camera/hedge
+path is armed for genuinely ambiguous hidden-set scenarios and cannot fire on a confident
+LiDAR answer.
+
+The camera score is monocular-depth cross-modal matching (M2): a small pretrained depth
+model predicts a relative depth map from the image, which is correlated against the map's
+rendered depth at each candidate pose. This replaces the old projected-edge overlap, which
+was too weak to disambiguate (it broke far more correct LiDAR answers than it fixed); M2
+ranks the true candidate far better, so it is a strictly better nudge inside the same gate.
 
 Usage: run_camera.py --scenarios <dir_root> --map <prior_map.pcd> --out <submission.txt>
 """
@@ -30,11 +36,9 @@ from common.submission_writer import (
 )
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "bl_vpr_rerank"))
-from projection import (
-    project_points, hypothesis_pose_matrix, remove_occluded, K_from_camera_info,
-    T_base_camera_from_calib,
-)
-from edge_score import image_edge_map, projected_edge_map, score_edge_agreement
+from projection import hypothesis_pose_matrix, K_from_camera_info, T_base_camera_from_calib
+from depth_render import render_depth, voxel_downsample
+from monodepth import load_session, predict_depth, depth_match_score
 
 RESOLUTION_M = 0.25
 YAW_STEP_DEG = 3.0
@@ -46,33 +50,72 @@ ICP_CROP_RADIUS_M = 10.0
 SENSOR_HEIGHT_M = 1.0
 TOP_K = 2
 CAMERA_CROP_RADIUS_M = 30.0
+RENDER_VOXEL_M = 0.15
+DEFAULT_DEPTH_MODEL = os.path.join(os.path.dirname(__file__), "..", "..", "models",
+                                   "depth_anything_v2_small_quantized.onnx")
 
 # Tie gate: engage the camera/hedge only when the top-2 correlation margin is below this.
 # Measured dev min margin is ~3.4% (000034), and the one known alias tie (000014, pre-fine-yaw)
 # was 0.53%, so 2% is inert on dev and would catch a real ~0.5% alias tie on the hidden set.
 TIE_MARGIN = 0.02
-IMAGE_CONF_FLOOR = 0.001   # image edge density below which the camera is deemed blank/untrusted
-CAMERA_GAP = 0.05          # min edge-agreement gap for the camera to break the tie on its own
+# Min depth-correlation gap for the camera to break a tie on its own; otherwise hedge. On a
+# blank/unreadable image the predicted depth is constant and both scores are 0 -> hedge.
+DEPTH_GAP = 0.03
+# Depth render/prediction width in pixels. At 320 the map crop is ~90% dense, which is where
+# the depth structure is clean; at full 1280 it is too sparse to score (see depth_render.py).
+DEPTH_WIDTH = 320
+
+# Bounded image-based local search around a candidate, so the score measures place ambiguity
+# rather than the 0.25 m / 0.5 deg candidate-grid offset (a 0.2 m offset costs ~0.06
+# correlation). Runs only on the rare near-tie, for two candidates, so the cost is bounded.
+SEARCH_TRANS_COARSE_M = (-0.5, 0.0, 0.5)
+SEARCH_TRANS_FINE_M = (-0.25, 0.0, 0.25)
+SEARCH_YAW_COARSE_DEG = (-1.0, 0.0, 1.0)
+SEARCH_YAW_FINE_DEG = (-0.5, 0.0, 0.5)
 
 
-def camera_edge_score(original_map, x_world, y_world, yaw, z, T_base_camera, K, width, height,
-                      image_edges):
-    T_map_base = hypothesis_pose_matrix(x_world, y_world, yaw, z=z)
-    dist2 = (original_map[:, 0] - x_world) ** 2 + (original_map[:, 1] - y_world) ** 2
-    local_map = original_map[dist2 <= CAMERA_CROP_RADIUS_M ** 2]
-    if local_map.shape[0] == 0:
+def camera_depth_score(render_map, x_world, y_world, yaw, T_base_camera, K, width, height,
+                       pred_small, local_search=True):
+    """Monocular-depth agreement (M2) at one candidate pose: correlation between the predicted
+    relative inverse depth and the map's rendered metric depth. Higher = better. `local_search`
+    re-scores a small window around the candidate and keeps the best, removing the candidate's
+    grid offset from the comparison."""
+    dist2 = (render_map[:, 0] - x_world) ** 2 + (render_map[:, 1] - y_world) ** 2
+    local = render_map[dist2 <= (CAMERA_CROP_RADIUS_M + 1.0) ** 2]
+    if local.shape[0] == 0:
         return 0.0
-    u, v, d = project_points(local_map, T_map_base, T_base_camera, K, width, height)
-    if len(u) == 0:
-        return 0.0
-    u, v, d = remove_occluded(u, v, d, width, height)
-    proj_edges = projected_edge_map(u, v, width, height)
-    return score_edge_agreement(proj_edges, image_edges)
+
+    def corr(x, y, yw):
+        depth, valid = render_depth(
+            local, hypothesis_pose_matrix(x, y, yw, z=SENSOR_HEIGHT_M),
+            T_base_camera, K, width, height, fill_iters=2)
+        return depth_match_score(pred_small, depth, valid)
+
+    best = corr(x_world, y_world, yaw)
+    if not local_search:
+        return best
+
+    bx, by, byaw = x_world, y_world, yaw
+    for dx in SEARCH_TRANS_COARSE_M:
+        for dy in SEARCH_TRANS_COARSE_M:
+            for dyaw in SEARCH_YAW_COARSE_DEG:
+                yw = yaw + np.radians(dyaw)
+                s = corr(x_world + dx, y_world + dy, yw)
+                if s > best:
+                    best, bx, by, byaw = s, x_world + dx, y_world + dy, yw
+    for dx in SEARCH_TRANS_FINE_M:
+        for dy in SEARCH_TRANS_FINE_M:
+            for dyaw in SEARCH_YAW_FINE_DEG:
+                s = corr(bx + dx, by + dy, byaw + np.radians(dyaw))
+                if s > best:
+                    best = s
+    return best
 
 
-def run_scenario(scenario_dir, map_points, original_map, x_min, y_min, length, width,
-                 slice_bands, slice_weights, query_half_extent_m):
-    scan = np.asarray(o3d.io.read_point_cloud(os.path.join(scenario_dir, "lidar.pcd")).points)
+def run_scenario(scenario_dir, map_points, render_map, x_min, y_min, length, width,
+                 slice_bands, slice_weights, query_half_extent_m, depth_session):
+    scan = np.asarray(o3d.io.read_point_cloud(
+        os.path.join(scenario_dir, "lidar.pcd")).points).astype(np.float32)
 
     topk = match_scan_to_map_topk(
         scan, map_points, length, width, slice_bands, slice_weights,
@@ -100,22 +143,39 @@ def run_scenario(scenario_dir, map_points, original_map, x_min, y_min, length, w
         return [{"T": pose(refined[0]), "w": 1.0}]
 
     # near-tie: consult the camera, else hedge
-    with open(os.path.join(scenario_dir, "camera_info.json")) as f:
+    cam_info_p = os.path.join(scenario_dir, "camera_info.json")
+    calib_p = os.path.join(scenario_dir, "calib.json")
+    cam_img_p = os.path.join(scenario_dir, "camera.png")
+    if not (os.path.exists(cam_info_p) and os.path.exists(calib_p) and os.path.exists(cam_img_p)):
+        w0 = round(s0 / (s0 + s1), WEIGHT_DECIMALS)
+        w1 = round(1.0 - w0, WEIGHT_DECIMALS)
+        return [{"T": pose(refined[0]), "w": w0}, {"T": pose(refined[1]), "w": w1}]
+
+    with open(cam_info_p) as f:
         camera_info = json.load(f)
-    with open(os.path.join(scenario_dir, "calib.json")) as f:
+    with open(calib_p) as f:
         calib = json.load(f)
-    image = np.array(Image.open(os.path.join(scenario_dir, "camera.png")))
-    K = K_from_camera_info(camera_info)
+    image = np.array(Image.open(cam_img_p))
+    K0 = K_from_camera_info(camera_info)
     T_base_camera = T_base_camera_from_calib(calib)
     width_img, height_img = camera_info["width"], camera_info["height"]
-    image_edges = image_edge_map(image)
-    edge_density = float(image_edges.mean())
 
-    v = [camera_edge_score(original_map, r["x"] + x_min, r["y"] + y_min, r["yaw"],
-                           SENSOR_HEIGHT_M, T_base_camera, K, width_img, height_img, image_edges)
+    dw = DEPTH_WIDTH
+    dh = int(round(height_img * dw / width_img))
+    s = width_img / dw
+    K = K0.copy()
+    K[0, 0] /= s
+    K[1, 1] /= s
+    K[0, 2] /= s
+    K[1, 2] /= s
+    pred = predict_depth(depth_session, image)
+    pred_small = np.asarray(Image.fromarray(pred).resize((dw, dh), Image.BILINEAR))
+
+    v = [camera_depth_score(render_map, r["x"] + x_min, r["y"] + y_min, r["yaw"],
+                            T_base_camera, K, dw, dh, pred_small)
          for r in refined[:2]]
 
-    if edge_density >= IMAGE_CONF_FLOOR and abs(v[0] - v[1]) >= CAMERA_GAP:
+    if abs(v[0] - v[1]) >= DEPTH_GAP:
         # camera confidently breaks the tie -> commit to the camera's choice
         pick = 0 if v[0] > v[1] else 1
         return [{"T": pose(refined[pick]), "w": 1.0}]
@@ -130,22 +190,24 @@ _CTX = {}
 
 
 def _init_worker(map_path, x_min, y_min, length, width, slice_bands, slice_weights,
-                 query_half_extent_m, scenarios):
-    map_pcd = o3d.io.read_point_cloud(map_path)
-    world = np.asarray(map_pcd.points)
+                 query_half_extent_m, scenarios, depth_model):
+    world = np.asarray(o3d.io.read_point_cloud(map_path).points)
     _CTX.update(scenarios=scenarios,
-                 map_points=world - np.array([x_min, y_min, 0.0]),
-                 original_map=world, x_min=x_min, y_min=y_min,
-                 length=length, width=width, slice_bands=slice_bands,
-                 slice_weights=slice_weights, query_half_extent_m=query_half_extent_m)
+                 map_points=(world - np.array([x_min, y_min, 0.0], dtype=np.float32)),
+                 render_map=voxel_downsample(world, RENDER_VOXEL_M),
+                 depth_session=load_session(depth_model),
+                 x_min=x_min, y_min=y_min, length=length, width=width,
+                 slice_bands=slice_bands, slice_weights=slice_weights,
+                 query_half_extent_m=query_half_extent_m)
 
 
 def _run_one(scenario_id):
     t0 = time.time()
     hyps = run_scenario(
-        os.path.join(_CTX["scenarios"], scenario_id), _CTX["map_points"], _CTX["original_map"],
+        os.path.join(_CTX["scenarios"], scenario_id), _CTX["map_points"], _CTX["render_map"],
         _CTX["x_min"], _CTX["y_min"], _CTX["length"], _CTX["width"],
-        _CTX["slice_bands"], _CTX["slice_weights"], _CTX["query_half_extent_m"])
+        _CTX["slice_bands"], _CTX["slice_weights"], _CTX["query_half_extent_m"],
+        _CTX["depth_session"])
     return scenario_id, hyps, time.time() - t0
 
 
@@ -155,7 +217,13 @@ def main():
     parser.add_argument("--map", required=True)
     parser.add_argument("--out", required=True)
     parser.add_argument("--workers", type=int, default=0)
+    parser.add_argument("--depth-model", default=DEFAULT_DEPTH_MODEL,
+                        help="ONNX monocular depth model; fetch with tools/fetch_depth_model.sh")
     args = parser.parse_args()
+
+    if not os.path.exists(args.depth_model):
+        parser.error(f"depth model not found: {args.depth_model}\n"
+                     f"run tools/fetch_depth_model.sh to download it")
 
     map_pcd = o3d.io.read_point_cloud(args.map)
     map_points = np.asarray(map_pcd.points)
@@ -172,7 +240,7 @@ def main():
     workers = args.workers if args.workers > 0 else (os.cpu_count() or 1)
     workers = max(1, min(workers, len(scenario_ids)))
     init_args = (args.map, x_min, y_min, length, width, slice_bands, slice_weights,
-                 query_half_extent_m, args.scenarios)
+                 query_half_extent_m, args.scenarios, args.depth_model)
 
     writer = SubmissionWriter(args.out)
     t_start = time.time()
@@ -193,11 +261,15 @@ def main():
 
     writer.write()
     write_submission_meta(
-        args.out + ".meta.json", method_name="bl_bbs_camera", runtime_sec_total=time.time() - t_start,
+        args.out + ".meta.json", method_name="bl_bbs_camera_depth",
+        runtime_sec_total=time.time() - t_start,
         params={"resolution_m": RESOLUTION_M, "yaw_step_deg": YAW_STEP_DEG,
                 "fine_yaw_step_deg": FINE_YAW_STEP_DEG, "fine_yaw_win_deg": FINE_YAW_WIN_DEG,
-                "top_k": TOP_K, "tie_margin": TIE_MARGIN,
-                "image_conf_floor": IMAGE_CONF_FLOOR, "camera_gap": CAMERA_GAP,
+                "icp_crop_radius_m": ICP_CROP_RADIUS_M,
+                "top_k": TOP_K, "tie_margin": TIE_MARGIN, "depth_gap": DEPTH_GAP,
+                "camera_method": "monodepth_m2", "depth_width": DEPTH_WIDTH,
+                "render_voxel_m": RENDER_VOXEL_M,
+                "depth_model": os.path.basename(args.depth_model),
                 "workers": workers, "cpu_sec_total": cpu_sec_total},
         n_scenarios=len(scenario_ids))
     print(f"wrote {args.out} ({len(scenario_ids)} scenarios)")

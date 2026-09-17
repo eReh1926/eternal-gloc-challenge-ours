@@ -40,6 +40,24 @@ def test_empty_edge_map_scores_zero():
     b[10, 10] = 1.0
     assert score_edge_agreement(a, b) == 0.0
     assert score_edge_agreement(b, a) == 0.0
+    # one-sided also zero
+    assert score_edge_agreement(a, b, symmetric=False) == 0.0
+    assert score_edge_agreement(b, a, symmetric=False) == 0.0
+
+
+def test_one_sided_avoids_penalizing_camera_only_edges():
+    base = np.zeros((50, 50), dtype=np.float32)
+    base[20:30, 20:30] = 1.0  # a square
+    a = base.copy()
+    b = base.copy()
+    b[10:15, 10:15] = 1.0  # extra edges only in 'b' (camera-only features)
+    # symmetric penalizes extra edges in both directions
+    sym = score_edge_agreement(a, b)
+    # one-sided only cares about projected -> image
+    one = score_edge_agreement(a, b, symmetric=False)
+    assert one > sym
+    # b has extra edges, so reverse one-sided is lower
+    assert score_edge_agreement(b, a, symmetric=False) < one
 
 
 def test_projected_edge_map_recovers_silhouette_boundary():

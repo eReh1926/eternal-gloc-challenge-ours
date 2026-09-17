@@ -42,11 +42,18 @@ def projected_edge_map(u: np.ndarray, v: np.ndarray, width: int, height: int,
     return edges.astype(np.float32) / 255.0
 
 
-def score_edge_agreement(projected: np.ndarray, image_edges: np.ndarray, dilate_px: int = 2) -> float:
+def score_edge_agreement(projected: np.ndarray, image_edges: np.ndarray, dilate_px: int = 2,
+                          symmetric: bool = True) -> float:
     """Normalized overlap: fraction of projected edge pixels with an image edge nearby
     (within dilate_px), symmetrized with the reverse direction. 0 = no agreement, 1 = perfect.
     dilate_px=2 was chosen empirically: looser tolerance (5+) let a 180-degree-flipped
-    hypothesis outscore the true pose in 2 of 3 real test scenarios; dilate_px=2 got all 3."""
+    hypothesis outscore the true pose in 2 of 3 real test scenarios; dilate_px=2 got all 3.
+
+    `symmetric=False` returns only the projected->image hit rate (one-sided), which avoids
+    penalising the true pose for camera-only edges (signs, posters, paint) that the map
+    cannot predict. The symmetric version charges the true pose for every such clutter edge,
+    so it can actually invert the ranking on camera-only features.
+    """
     if projected.sum() == 0 or image_edges.sum() == 0:
         return 0.0
 
@@ -60,5 +67,9 @@ def score_edge_agreement(projected: np.ndarray, image_edges: np.ndarray, dilate_
     img_mask = image_edges > 0
 
     proj_hit_rate = (proj_mask & image_dilated).sum() / max(1, proj_mask.sum())
-    img_hit_rate = (img_mask & projected_dilated).sum() / max(1, img_mask.sum())
+    if not symmetric:
+        return float(proj_hit_rate)
+
+    img_mask = image_edges > 0
+    img_hit_rate = (img_mask & cv2.dilate((projected > 0).astype(np.uint8), np.ones((dilate_px, dilate_px), np.uint8)) > 0).sum() / max(1, img_mask.sum())
     return float(0.5 * (proj_hit_rate + img_hit_rate))
