@@ -16,6 +16,9 @@ import open3d as o3d
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from common.bev import build_slice_bands, match_scan_to_map
+from common.ambiguity import (best_ceiling_candidate, build_ceiling_index, ceiling_alignment,
+                              scan_ceiling_points, CEILING_TAU_M, OVERRIDE_DIST_M,
+                              CEILING_CANDIDATE_MIN, CEILING_OVERRIDE_MARGIN)
 from common.icp import refine_pose, crop_map_near
 from common.orientation import dominant_normal, yaw_candidates_deg
 from common.submission_writer import SubmissionWriter, write_submission_meta, pose_matrix_from_xy_yaw
@@ -35,6 +38,15 @@ FINE_YAW_WIN_DEG = 4.5
 REFINE_STEP_M = 0.1
 REFINE_RADIUS_M = 0.2
 REFINE_TOP_K = 2
+# 3D ceiling re-rank: the binary BEV unions all heights, so adjacent rack rows and 90/180-deg
+# flips score almost identically. The ceiling (trusses/lamps/HVAC) is the least repetitive
+# structure in the map, so re-ranking the top distinct BEV peaks by how tightly the scan's
+# ceiling points land on the map's separates them. The re-rank is expensive (a second top-K
+# pass + KD-tree queries), so it only runs when the incumbent's own ceiling alignment is weak:
+# at the true pose that alignment is high (~0.95+), at an aliased bay it is lower (the 7
+# residual failures sit at 0.69-0.89). The gate keeps the unambiguous scenarios on the fast
+# path. Recalibrated 0.98 -> 0.93 on the 300-scenario split (0.98 fired on correct poses).
+CEILING_INCUMBENT_GATE = 0.93
 # 5 m was too small a context window for ICP to constrain the fit. Point-to-plane ICP is only
 # pinned where surface normals span several orientations, and a 5 m disc around a warehouse
 # pose is mostly one flat floor, so the solution slides (scenario 000036 lands 0.175 m / 2.4 deg
@@ -80,7 +92,9 @@ def _pruned_yaws(scan: np.ndarray, map_orientation):
 
 def run_scenario(scenario_dir: str, map_points: np.ndarray, length: float, width: float,
                   slice_bands, slice_weights, query_half_extent_m: float,
-                  map_orientation=None, refine_step_m: float = REFINE_STEP_M):
+                  map_orientation=None, refine_step_m: float = REFINE_STEP_M,
+                  ceiling_tree=None, ceil_lo: float = None, ambiguity: bool = True,
+                  info: dict = None):
     lidar_path = os.path.join(scenario_dir, "lidar.pcd")
     scan = np.asarray(o3d.io.read_point_cloud(lidar_path).points).astype(np.float32)
 
@@ -99,6 +113,30 @@ def run_scenario(scenario_dir: str, map_points: np.ndarray, length: float, width
         yaw_candidates_deg=yaw_candidates,
         refine_step_m=refine_step_m, refine_radius_m=REFINE_RADIUS_M, refine_top_k=REFINE_TOP_K,
     )
+
+    # 3D ceiling re-rank (see CEILING_INCUMBENT_GATE). The incumbent is already sub-cell refined;
+    # an overridden candidate is a coarse 0.25 m placement and the ICP below refines it. The
+    # candidate search bands the scan, so it gets the map-frame copy; the alignment signal lifts
+    # raw scan z itself.
+    if info is not None:
+        info["ambiguity_override"] = False
+        info["incumbent_ceiling_align"] = None
+    if ambiguity and ceiling_tree is not None and ceil_lo is not None:
+        scan_ceil = scan_ceiling_points(scan, ceil_lo)
+        incumbent_align = ceiling_alignment(scan_ceil, ceiling_tree, x, y, yaw, CEILING_TAU_M)
+        if info is not None:
+            info["incumbent_ceiling_align"] = incumbent_align
+        if incumbent_align < CEILING_INCUMBENT_GATE:
+            cand = best_ceiling_candidate(
+                scan_map_frame, map_points, length, width, slice_bands, slice_weights,
+                query_half_extent_m, scan_ceil, ceiling_tree, tau=CEILING_TAU_M,
+                yaw_candidates_deg=yaw_candidates)
+            if (cand is not None and cand[3] >= CEILING_CANDIDATE_MIN
+                    and np.hypot(cand[0] - x, cand[1] - y) > OVERRIDE_DIST_M
+                    and cand[3] > incumbent_align + CEILING_OVERRIDE_MARGIN):
+                x, y, yaw = float(cand[0]), float(cand[1]), float(cand[2])
+                if info is not None:
+                    info["ambiguity_override"] = True
 
     local_map = crop_map_near(map_points, x, y, ICP_CROP_RADIUS_M)
     if local_map.shape[0] > 100:
@@ -124,23 +162,28 @@ _CTX = {}
 
 
 def _init_worker(map_path, x_min, y_min, length, width, slice_bands, slice_weights,
-                  query_half_extent_m, scenarios, map_orientation, refine_step_m):
+                  query_half_extent_m, scenarios, map_orientation, refine_step_m, ambiguity):
     map_points = np.asarray(o3d.io.read_point_cloud(map_path).points).astype(np.float32)
-    _CTX.update(scenarios=scenarios,
-                map_points=map_points - np.array([x_min, y_min, 0.0], dtype=np.float32),
+    shifted = map_points - np.array([x_min, y_min, 0.0], dtype=np.float32)
+    ceil_lo = float(slice_bands[-1][0])
+    ceiling_tree = build_ceiling_index(shifted, ceil_lo) if ambiguity else None
+    _CTX.update(scenarios=scenarios, map_points=shifted,
                 length=length, width=width, slice_bands=slice_bands,
                 slice_weights=slice_weights, query_half_extent_m=query_half_extent_m,
-                map_orientation=map_orientation, refine_step_m=refine_step_m)
+                map_orientation=map_orientation, refine_step_m=refine_step_m,
+                ceiling_tree=ceiling_tree, ceil_lo=ceil_lo, ambiguity=ambiguity)
 
 
 def _run_one(scenario_id: str):
     t0 = time.time()
+    info = {}
     result = run_scenario(
         os.path.join(_CTX["scenarios"], scenario_id), _CTX["map_points"],
         _CTX["length"], _CTX["width"], _CTX["slice_bands"], _CTX["slice_weights"],
         _CTX["query_half_extent_m"], _CTX["map_orientation"],
-        refine_step_m=_CTX["refine_step_m"])
-    return (scenario_id, *result, time.time() - t0)
+        refine_step_m=_CTX["refine_step_m"], ceiling_tree=_CTX["ceiling_tree"],
+        ceil_lo=_CTX["ceil_lo"], ambiguity=_CTX["ambiguity"], info=info)
+    return (scenario_id, *result, time.time() - t0, info)
 
 
 def main():
@@ -156,8 +199,12 @@ def main():
     parser.add_argument("--no-refine", action="store_true",
                          help="disable the sub-cell (0.1 m) translation refinement of the top-2 "
                               "BEV peaks (the pre-refinement behaviour: 0.25 m lattice answer)")
+    parser.add_argument("--no-ambiguity", action="store_true",
+                         help="disable the 3D ceiling-alignment candidate re-rank (the "
+                              "pre-ambiguity behaviour: bare BEV + ICP)")
     args = parser.parse_args()
     refine_step_m = None if args.no_refine else REFINE_STEP_M
+    ambiguity = not args.no_ambiguity
 
     map_pcd = o3d.io.read_point_cloud(args.map)
     map_points = np.asarray(map_pcd.points).astype(np.float32)
@@ -196,7 +243,7 @@ def main():
     workers = args.workers if args.workers > 0 else (os.cpu_count() or 1)
     workers = max(1, min(workers, len(scenario_ids)))
     init_args = (args.map, x_min, y_min, length, width, slice_bands, slice_weights,
-                 query_half_extent_m, args.scenarios, map_orientation, refine_step_m)
+                 query_half_extent_m, args.scenarios, map_orientation, refine_step_m, ambiguity)
 
     t_start = time.time()
     if workers == 1:
@@ -209,14 +256,16 @@ def main():
         with ctx.Pool(workers, initializer=_init_worker, initargs=init_args) as pool:
             results = pool.map(_run_one, scenario_ids)
 
-    cpu_sec_total = sum(r[-1] for r in results)
-    n_pruned = sum(1 for r in results if r[-2])
-    for scenario_id, x, y, yaw, score, fitness, per_slice, pruned, elapsed in results:
+    cpu_sec_total = sum(r[-2] for r in results)
+    n_pruned = sum(1 for r in results if r[-3])
+    n_override = sum(1 for r in results if r[-1].get("ambiguity_override"))
+    for scenario_id, x, y, yaw, score, fitness, per_slice, pruned, elapsed, info in results:
         # answers are in the ORIGINAL map frame (undo the shift above)
         T = pose_matrix_from_xy_yaw(x + x_min, y + y_min, yaw, z=SENSOR_HEIGHT_M)
         writer.add(scenario_id, T, weight=1.0, k=0)
         print(f"{scenario_id}: pose=({x + x_min:.2f}, {y + y_min:.2f}, yaw={np.degrees(yaw):.1f}deg) "
               f"score={score:.1f} icp_fitness={fitness:.2f} slices={[f'{s:.1f}' for s in per_slice]} "
+              f"{'reranked ' if info.get('ambiguity_override') else ''}"
               f"{'pruned' if pruned else 'full-sweep'} ({elapsed:.1f}s)")
 
     writer.write()
@@ -226,6 +275,9 @@ def main():
                 "fine_yaw_step_deg": FINE_YAW_STEP_DEG, "fine_yaw_win_deg": FINE_YAW_WIN_DEG,
                 "refine_step_m": refine_step_m, "refine_radius_m": REFINE_RADIUS_M,
                 "refine_top_k": REFINE_TOP_K,
+                "ambiguity_rerank": ambiguity,
+                "ambiguity_overrides": n_override,
+                "ceiling_incumbent_gate": CEILING_INCUMBENT_GATE,
                 "icp_crop_radius_m": ICP_CROP_RADIUS_M, "slice_weights": slice_weights,
                 "orient_prune": map_orientation is not None,
                 "orient_pruned_scenarios": n_pruned,
